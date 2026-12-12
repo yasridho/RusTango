@@ -1,0 +1,12 @@
+[graph]
+all-features = true
+exclude-dev = false
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

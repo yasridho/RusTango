@@ -1,0 +1,10 @@
+/target/
+.env
+.env.*
+!.env.example
+/.aws/
+/.codex/
+/.agents/
+
+# Local static-analysis caches
+.dccache

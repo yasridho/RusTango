@@ -1,0 +1,71 @@
+//! Private-message framing without application-specific presentation.
+
+use crate::client::ClientError;
+
+/// Encodes ordinary PM text, using Chatango paragraphs for line breaks.
+/// This adds no name color, font, or text color.
+pub fn escape_text(text: &str) -> String {
+    let escaped = crate::room::escape_text(text);
+    if escaped.contains("<br/>") {
+        format!("<P>{}</P>", escaped.replace("<br/>", "</P><P>"))
+    } else {
+        escaped
+    }
+}
+
+/// Constructs a text PM with the protocol's message envelope.
+pub fn pm_message(account: &str, message: &str) -> Result<String, ClientError> {
+    if message.is_empty() {
+        return Err(ClientError::Protocol);
+    }
+    pm_markup(account, &format!("<m v=\"1\">{}</m>", escape_text(message)))
+}
+
+/// Preserves complete caller-supplied PM markup, including its message envelope.
+/// Frame delimiters are encoded; the library adds no presentation tags.
+pub fn pm_markup(account: &str, markup: &str) -> Result<String, ClientError> {
+    let account = crate::canonical_name(account).ok_or(ClientError::InvalidCredentials)?;
+    if account.contains([':', '\r', '\n', '\0']) || markup.is_empty() {
+        return Err(ClientError::Protocol);
+    }
+    let markup = markup
+        .replace('\0', "&#0;")
+        .replace("\r\n", "\n")
+        .replace(['\r', '\n'], "<br/>");
+    Ok(format!("msg:{account}:{markup}\r\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_has_only_the_protocol_envelope_and_round_trips_special_characters() {
+        let text = "A & <tag> ' \"\nsecond\0\u{2067}مرحبا\u{2069}";
+        let frame = pm_message(" Alice ", text).unwrap();
+        assert!(frame.starts_with("msg:alice:<m v=\"1\"><P>A &amp; &lt;tag&gt;"));
+        let markup = frame
+            .strip_prefix("msg:alice:")
+            .unwrap()
+            .strip_suffix("\r\n")
+            .unwrap();
+        assert_eq!(crate::visible_pm_markup(markup), text);
+        assert!(!markup.contains("<n"));
+        assert!(!markup.contains("<g"));
+    }
+
+    #[test]
+    fn caller_markup_is_preserved_and_cannot_inject_another_frame() {
+        let markup = "<n123456/><m v=\"1\"><g x12sabcdef=\"1\">hello</g></m>";
+        assert_eq!(
+            pm_markup("alice", markup).unwrap(),
+            format!("msg:alice:{markup}\r\n")
+        );
+        assert_eq!(
+            pm_markup("alice", "one\0two\r\nthree").unwrap(),
+            "msg:alice:one&#0;two<br/>three\r\n"
+        );
+        assert!(pm_markup("alice\r\nmsg:bob", markup).is_err());
+        assert!(pm_message("alice", "").is_err());
+    }
+}
