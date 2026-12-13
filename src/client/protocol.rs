@@ -353,6 +353,8 @@ pub struct RoomParticipant {
     pub puid: Option<String>,
     pub session_id: String,
     /// Server timestamp from `gparticipants`/`participant`, in Unix milliseconds.
+    /// This is the participant connection's join time. Leave and reconnect frames
+    /// can retain that original value; it is not the time of each state change.
     pub server_timestamp_millis: Option<u64>,
 }
 
