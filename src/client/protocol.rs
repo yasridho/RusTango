@@ -2,8 +2,14 @@
 
 #[path = "chatango_xml.rs"]
 mod chatango_xml;
+#[path = "message_style.rs"]
+mod message_style;
 #[path = "moderator.rs"]
 mod moderator;
+#[path = "premium.rs"]
+mod premium;
+#[path = "resources.rs"]
+mod resources;
 #[path = "room_content.rs"]
 mod room_content;
 #[path = "rustls_http.rs"]
@@ -14,7 +20,10 @@ mod tungstenite_websocket;
 pub use chatango_xml::{
     LanguagePack, MessageBackground, ProfileLocation, UserProfile, WidgetLanguage,
 };
+pub use message_style::MessageStyle;
 pub use moderator::{ModeratorOperation, ModeratorPermission, ModeratorPermissions, RoomModerator};
+pub use premium::{PremiumInfo, PremiumStatus};
+pub use resources::{profile_resources, uploaded_image_urls, ProfileResources, UploadedImageUrls};
 pub use room_content::{AnnouncementSettings, RoomAnnouncement};
 
 use crate::room::{room_host, room_markup, room_message, SendError};
@@ -31,31 +40,51 @@ use tungstenite_websocket::TungsteniteWebSocket;
 #[cfg(test)]
 const MAX_INITIAL_ROOM_EVENTS: usize = 150;
 
+/// Failure of argument validation, a Chatango protocol exchange or transport I/O.
+///
+/// See the [client error guide](crate::client#handling-errors). A failed write or
+/// missing acknowledgement must not be treated as proof that nothing reached
+/// the server. Prefer the [`std::fmt::Display`] representation for routine logs;
+/// transport details in `Debug` can contain identifiers or connection context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
+    /// A room name or outgoing message failed local validation.
     Room(SendError),
+    /// Secure random initialization failed.
     Tls,
+    /// Transport failure, optionally including an HTTP status.
     Transport {
+        /// Stage that failed, such as HTTP response or WebSocket setup.
         stage: &'static str,
+        /// HTTP status when available, otherwise a transport-specific code or zero.
         code: c_int,
+        /// Underlying diagnostic text; avoid exposing this to unrelated users.
         message: String,
     },
+    /// Invalid protocol arguments, framing or response representation.
     Protocol,
+    /// Chatango rejected authentication or returned mismatched account evidence.
     LoginDenied,
     /// The authenticated account lacks the permission required for an action.
     DeliveryDenied,
     /// Chatango explicitly refused an outgoing room or private message.
     DeliveryRejected(DeliveryRejection),
+    /// The server requested a delay before another operation.
     RateLimited(Duration),
+    /// An expected message acknowledgement was absent in a protocol exchange.
     MissingDeliveryAcknowledgement,
     /// Chatango closed this session because the account connected elsewhere.
     SessionReplaced,
     /// A moderator mask violates a dependency enforced by Chatango.
     InvalidModeratorPermissions {
+        /// Required permission bits missing from the supplied mask.
         missing: ModeratorPermissions,
     },
+    /// Credentials or an identity field contain unsupported protocol delimiters.
     InvalidCredentials,
+    /// A local I/O operation failed.
     Io,
+    /// An operation deadline elapsed, including time waiting for capacity.
     Timeout,
     /// A written room message has no matching server confirmation.
     DeliveryUnknown,
@@ -67,7 +96,13 @@ pub enum ClientError {
     Closed,
     /// The bounded command queue cannot accept more pending work.
     QueueFull,
+    /// Buffer sizes, timing values or reconnect delays are invalid.
     InvalidSessionOptions,
+    /// A public HTTP resource exceeded the library's response-byte limit.
+    ResponseTooLarge {
+        /// Maximum permitted public-response bytes.
+        limit: usize,
+    },
 }
 
 impl std::fmt::Display for ClientError {
@@ -241,28 +276,33 @@ impl AccountLookup {
     }
 }
 
+/// Ordered PM content, query replies and server notices.
+/// Replies can also satisfy a waiting [`crate::client::PmHandle`] query.
+/// No variant is a positive outgoing-PM delivery acknowledgement.
 #[derive(Clone, PartialEq, Eq)]
 pub enum PmEvent {
+    /// A replacement PM connection authenticated successfully.
     Reconnected,
     /// A server notice, without a positive delivery acknowledgement.
     SendWarning(DeliveryRejection),
+    /// A live or offline incoming PM, distinguished inside [`ChatEvent`].
     Message(ChatEvent),
+    /// A presence reply with separately documented activity units.
     Presence(Presence),
+    /// A PM account-addressability lookup reply.
     AccountLookup(AccountLookup),
-    Premium {
-        expires_at: u64,
-    },
+    /// Premium category and optional expiry for the connected account.
+    Premium(PremiumInfo),
+    /// Current friend-list snapshot.
     ContactList(Vec<PmContact>),
+    /// Server reply to adding an account to the friend list.
     ContactAdded(PmContact),
+    /// Incremental friend-list state/activity information.
     ContactStatus(PmContact),
     /// `idleupdate` uses 0 for idle and 1 for active, without historical time.
-    IdleUpdate {
-        account: String,
-        active: bool,
-    },
-    ContactRemoved {
-        account: String,
-    },
+    IdleUpdate { account: String, active: bool },
+    /// Server reply to removing an account from the friend list.
+    ContactRemoved { account: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,6 +365,11 @@ impl RoomParticipant {
     }
 }
 
+/// Ordered room content, state updates and server notices.
+///
+/// [`Self::MessageConfirmed`] updates an already delivered message's ID; do not
+/// process its body as another live message. History and announcements remain
+/// distinct from live participant messages. Keep the event reader active.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RoomEvent {
     /// The room authenticated again after a transient connection failure.
@@ -334,57 +379,72 @@ pub enum RoomEvent {
     /// An explicit server sending notice, retained independently of a pending request.
     SendWarning(DeliveryRejection),
     /// Chatango sent `show_tb:<seconds>`, starting a timed sending restriction.
-    FloodRestricted {
-        remaining: Duration,
-    },
+    FloodRestricted { remaining: Duration },
     /// Chatango sent `tb:<seconds>`, reporting the remaining restriction.
-    FloodRestrictionRemaining {
-        remaining: Duration,
-    },
+    FloodRestrictionRemaining { remaining: Duration },
+    /// A live message, possibly still identified by a provisional ID.
     Message(RoomMessage),
+    /// A permanent-ID update for an already delivered live message.
     MessageConfirmed(crate::RoomMessageConfirmation),
+    /// An older message from initial or explicitly requested history.
     History(RoomMessage),
-    HistoryBatchComplete {
-        request_id: u32,
-    },
+    /// Completion of a requested history batch.
+    HistoryBatchComplete { request_id: u32 },
+    /// The server has no more history; no request ID is supplied.
     HistoryExhausted,
+    /// A throttled history query with an absolute server retry time.
     HistoryRequestLimited {
         request_id: u32,
         /// Absolute server time in milliseconds, not a relative delay.
         retry_at_millis: u64,
     },
+    /// Room-owned announcement content, not a participant message.
     Announcement(RoomAnnouncement),
+    /// Stored announcement settings, or `None` when unconfigured.
     AnnouncementSettings(Option<AnnouncementSettings>),
+    /// A participant-list snapshot.
     Participants(Vec<RoomParticipant>),
+    /// An incremental participant join, leave or reconnect.
     ParticipantChanged {
         kind: ParticipantChangeKind,
         participant: RoomParticipant,
     },
+    /// Server-reported room user count.
     UserCount(usize),
+    /// Moderator-list, designation and permission-mask state.
     Moderators {
         moderators: Vec<String>,
         designated: Vec<String>,
         details: Vec<RoomModerator>,
     },
+    /// A rejected add/update/remove moderator operation.
     ModeratorChangeRejected {
         operation: ModeratorOperation,
         code: Option<u32>,
     },
+    /// Last observed room access and content settings.
     Settings(RoomSettings),
+    /// The ban-list snapshot supplied by the server.
     BanList(Vec<BanRecord>),
+    /// Configured banned-word list.
     BannedWords(Vec<String>),
+    /// A ban reported by the server.
     Banned(BanRecord),
+    /// An unban reported by the server.
     Unbanned(BanRecord),
+    /// A deleted permanent message ID.
     MessageDeleted(String),
+    /// Multiple deleted permanent message IDs.
     MessagesDeleted(Vec<String>),
+    /// The server reported a room-wide message clear.
     AllMessagesCleared,
+    /// Server pacing information used by the outgoing room driver.
     RateLimit {
         interval: Duration,
         remaining: Duration,
     },
-    Premium {
-        expires_at: u64,
-    },
+    /// Premium category and optional expiry for the authenticated account.
+    Premium(PremiumInfo),
 }
 
 impl BanRecord {
@@ -449,17 +509,130 @@ pub struct RoomMetadata {
     pub last_modified: Option<String>,
 }
 
-/// Reads the public `mod1.xml` profile consumed by Chatango's widget.
+/// Reads an account's public mini-profile from `mod1.xml`.
+///
+/// The account is trimmed and lowercased. Fields absent from the XML remain
+/// empty or optional as documented on [`UserProfile`]. This does not read the
+/// legacy full-profile editor or prove that an account is addressable over PM.
+/// It needs no credentials or room/PM session and uses the shared
+/// [public HTTP limits](crate::client#independent-public-http-reads).
+///
+/// # Errors
+///
+/// Invalid handles or a response without the expected `mod` envelope return
+/// [`ClientError::Protocol`], including an HTTP 200 placeholder image.
+/// Network/TLS/HTTP failures return [`ClientError::Transport`]; deadlines can
+/// return [`ClientError::Timeout`], and oversized bodies return
+/// [`ClientError::ResponseTooLarge`].
 pub async fn user_profile(account: &str) -> Result<UserProfile, ClientError> {
     RustlsHttp::user_profile(account).await
 }
 
-/// Reads the public `msgbg.xml` message-background settings consumed by the widget.
+/// Reads the public premium category for a caller-supplied account.
+///
+/// This queries `/isprem` without credentials or a room/PM connection. The account
+/// is trimmed and lowercased. [`PremiumInfo`] retains the numeric classification
+/// through [`PremiumStatus::code`] and an optional Unix-second expiry. An
+/// unavailable category is a successful response with unknown status, not an
+/// account-existence result. No cache or automatic message styling is applied.
+/// The [public HTTP limits](crate::client#independent-public-http-reads) apply.
+///
+/// # Errors
+///
+/// Invalid handles and malformed payloads return [`ClientError::Protocol`].
+/// Connection/TLS/HTTP failures return [`ClientError::Transport`]; deadline and
+/// body-limit failures return [`ClientError::Timeout`] or
+/// [`ClientError::ResponseTooLarge`]. Failures never become inactive status.
+///
+/// # Examples
+///
+/// ```no_run
+/// use chatango::client::{premium_status, ClientError};
+///
+/// async fn check(account: &str) -> Result<(), ClientError> {
+///     let premium = premium_status(account).await?;
+///     match premium.status.is_active() {
+///         Some(true) => { /* Server reports active premium. */ }
+///         Some(false) => { /* Server reports a known inactive category. */ }
+///         None => { /* Information is unavailable or the code is unknown. */ }
+///     }
+///     let _optional_expiry = premium.expires_at;
+///     Ok(())
+/// }
+/// ```
+pub async fn premium_status(account: &str) -> Result<PremiumInfo, ClientError> {
+    RustlsHttp::premium_status(account).await
+}
+
+/// Reads saved presentation preferences from an account's `msgstyles.json`.
+///
+/// The account is trimmed and lowercased. Supplied JSON fields override
+/// [`MessageStyle::default`] and additional fields are retained. The three
+/// outcomes are deliberately distinct:
+///
+/// - `Ok(Some(style))`: a valid settings object, with defaults for omitted keys.
+/// - `Ok(None)`: HTTP 404 or the content service's JPEG placeholder, even if that
+///   image arrived with HTTP 200 at the `.json` URL.
+/// - `Err(error)`: malformed data, wrong known-field types or a request failure.
+///
+/// This public read needs no credentials and never changes outgoing formatting.
+/// The [public HTTP limits](crate::client#independent-public-http-reads) apply.
+///
+/// # Errors
+///
+/// Invalid handles, invalid JSON, a non-object JSON value and wrong known-field
+/// types return [`ClientError::Protocol`]. HTTP errors other than 404 and network
+/// failures return [`ClientError::Transport`]. Deadlines can return
+/// [`ClientError::Timeout`]; the body cap returns [`ClientError::ResponseTooLarge`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use chatango::client::{message_style, ClientError};
+///
+/// async fn preferences(account: &str) -> Result<(), ClientError> {
+///     // Explicitly choose Chatango defaults only for the unavailable-file case.
+///     let style = message_style(account).await?.unwrap_or_default();
+///     let _font_identifier = style.font_family;
+///     let _saved_bold_preference = style.bold;
+///     Ok(())
+/// }
+/// ```
+pub async fn message_style(account: &str) -> Result<Option<MessageStyle>, ClientError> {
+    RustlsHttp::message_style(account).await
+}
+
+/// Reads the public `msgbg.xml` message-background settings for an account.
+///
+/// The account is trimmed and lowercased. [`MessageBackground::uses_image`]
+/// determines whether its returned image URL is enabled.
+/// [`MessageBackground::recording_revision`] preserves `hasrec` without guessing
+/// timestamp units or converting it to a boolean. This read neither enables a
+/// background nor establishes premium entitlement. It needs no credentials and
+/// uses the [public HTTP limits](crate::client#independent-public-http-reads).
+///
+/// # Errors
+///
+/// Invalid handles, invalid attributes or a missing `bgi` envelope return
+/// [`ClientError::Protocol`]. Network/TLS/HTTP failures return
+/// [`ClientError::Transport`]; deadline and size failures can return
+/// [`ClientError::Timeout`] and [`ClientError::ResponseTooLarge`].
 pub async fn message_background(account: &str) -> Result<MessageBackground, ClientError> {
     RustlsHttp::message_background(account).await
 }
 
 /// Reads a localized string bundle from the widget's `lang-xml` directory.
+///
+/// `pack` is a nonempty ASCII alphanumeric/underscore pack name; `language`
+/// selects one of the supported widget language codes. This is a public read
+/// subject to the [shared HTTP limits](crate::client#independent-public-http-reads).
+///
+/// # Errors
+///
+/// Returns [`ClientError::Protocol`] for an invalid pack name, malformed XML or
+/// a mismatched pack envelope. Request failures, deadlines and the byte limit
+/// use [`ClientError::Transport`], [`ClientError::Timeout`] and
+/// [`ClientError::ResponseTooLarge`] respectively.
 pub async fn language_pack(
     pack: &str,
     language: WidgetLanguage,
@@ -778,10 +951,7 @@ impl PmInbox {
                 ))
             }
             "kickingoff" => return Err(ClientError::SessionReplaced),
-            "premium" => {
-                return parse_premium_expiry(frame)
-                    .map(|expires_at| Some(PmEvent::Premium { expires_at }))
-            }
+            "premium" => return parse_premium(frame).map(|info| Some(PmEvent::Premium(info))),
             _ => {}
         }
         if let Some(event) = crate::parse_pm(frame).map_err(|_| ClientError::Protocol)? {
@@ -1128,7 +1298,7 @@ impl JoinedRoom {
         if !permissions.can_write_back() {
             return Err(ClientError::Protocol);
         }
-        let account = chatango_xml::normalized_handle(account)?;
+        let account = resources::normalized_handle(account)?;
         self.send_command("addmod", &[&account, &permissions.bits().to_string()])
             .await
     }
@@ -1147,7 +1317,7 @@ impl JoinedRoom {
         if !permissions.can_write_back() {
             return Err(ClientError::Protocol);
         }
-        let account = chatango_xml::normalized_handle(account)?;
+        let account = resources::normalized_handle(account)?;
         self.send_command("updmod", &[&account, &permissions.bits().to_string()])
             .await
     }
@@ -1168,7 +1338,7 @@ impl JoinedRoom {
 
     pub async fn remove_moderator(&mut self, account: &str) -> Result<(), ClientError> {
         self.require_edit_moderators()?;
-        let account = chatango_xml::normalized_handle(account)?;
+        let account = resources::normalized_handle(account)?;
         self.send_command("removemod", &[&account]).await
     }
 
@@ -1186,6 +1356,7 @@ impl JoinedRoom {
         self.send_command("getratelimit", &[]).await
     }
 
+    /// Requests a fresh status using Chatango's force-check argument.
     pub async fn request_premium(&mut self) -> Result<(), ClientError> {
         self.send_command("getpremium", &["1"]).await
     }
@@ -1419,10 +1590,7 @@ impl JoinedRoom {
                 let seconds = fields.parse::<u64>().map_err(|_| ClientError::Protocol)?;
                 return Err(ClientError::RateLimited(checked_countdown(seconds)?));
             }
-            "premium" => {
-                return parse_premium_expiry(trimmed)
-                    .map(|expires_at| Some(RoomEvent::Premium { expires_at }))
-            }
+            "premium" => return parse_premium(trimmed).map(|info| Some(RoomEvent::Premium(info))),
             "show_fw" => return Ok(Some(RoomEvent::FloodWarning)),
             "show_tb" => {
                 return Ok(Some(RoomEvent::FloodRestricted {
@@ -1524,13 +1692,12 @@ fn parse_optional_error_code(fields: &str) -> Result<Option<u32>, ClientError> {
     }
 }
 
-fn parse_premium_expiry(frame: &str) -> Result<u64, ClientError> {
-    let value = frame.split(':').nth(2).ok_or(ClientError::Protocol)?;
-    let expiry = value.parse::<f64>().map_err(|_| ClientError::Protocol)?;
-    if !expiry.is_finite() || expiry.is_sign_negative() || expiry > u64::MAX as f64 {
-        return Err(ClientError::Protocol);
-    }
-    Ok(expiry as u64)
+fn parse_premium(frame: &str) -> Result<PremiumInfo, ClientError> {
+    PremiumInfo::parse(
+        frame
+            .strip_prefix("premium:")
+            .ok_or(ClientError::Protocol)?,
+    )
 }
 
 fn parse_participants(fields: &str) -> Result<Vec<RoomParticipant>, ClientError> {
@@ -1828,11 +1995,26 @@ fn widget_send_id(random: u32) -> String {
     }
 }
 
+/// Async text transport for caller-supplied room or PM connections.
+///
+/// Implement with `async_trait` for a trusted alternate transport, then use
+/// [`crate::client::RoomSession::login_over`] or [`crate::client::PmInbox::login_over`].
+/// The transport receives authentication data; do not log authenticated frames.
+/// Preserve protocol text/delimiters, honor deadlines and retain partial input
+/// in adapter state when a read future is cancelled. The built-in transport
+/// handles WebSocket ping/pong separately from Chatango text keepalives.
+/// Custom transports have no replacement factory and disable automatic reconnect.
 #[async_trait]
 pub trait RoomConnection: Send {
+    /// Writes the complete payload or returns an error. Failure/cancellation
+    /// does not guarantee that the peer received no bytes.
     async fn send_text(&mut self, text: &str) -> Result<(), ClientError>;
+    /// Receives the next protocol text response, preserving its content.
     async fn read_text(&mut self) -> Result<String, ClientError>;
+    /// Receives a response within `timeout`, returning [`ClientError::Timeout`]
+    /// at the deadline rather than falling back to an unbounded read.
     async fn read_text_timeout(&mut self, timeout: Duration) -> Result<String, ClientError>;
+    /// Performs best-effort shutdown and releases transport resources.
     async fn close(&mut self);
 }
 
@@ -2292,11 +2474,14 @@ mod tests {
         );
         assert_eq!(parse_rate_limit("5"), Err(ClientError::Protocol));
         assert_eq!(
-            parse_premium_expiry("premium:1:2000000000.75"),
-            Ok(2_000_000_000)
+            parse_premium("premium:200:2000000000.75"),
+            Ok(PremiumInfo {
+                status: PremiumStatus::Payer,
+                expires_at: Some(2_000_000_000)
+            })
         );
         assert_eq!(
-            parse_premium_expiry("premium:1:nope"),
+            parse_premium("premium:200:nope"),
             Err(ClientError::Protocol)
         );
     }
@@ -2308,7 +2493,9 @@ mod tests {
                 "v:15:15",
                 "ok:user:123:M:user:1000:127.0.0.1::0",
                 "inited",
-                "premium:1:2000000000.75",
+                "premium:200:2000000000.75",
+                "premium:210",
+                "premium:777:0",
             ]
             .into_iter()
             .map(str::to_owned)
@@ -2325,9 +2512,24 @@ mod tests {
         room.request_premium().await.unwrap();
         assert!(matches!(
             room.read_event().await.unwrap(),
-            RoomEvent::Premium {
-                expires_at: 2_000_000_000
-            }
+            RoomEvent::Premium(PremiumInfo {
+                status: PremiumStatus::Payer,
+                expires_at: Some(2_000_000_000)
+            })
+        ));
+        assert!(matches!(
+            room.read_event().await.unwrap(),
+            RoomEvent::Premium(PremiumInfo {
+                status: PremiumStatus::GiftRecipient,
+                expires_at: None
+            })
+        ));
+        assert!(matches!(
+            room.read_event().await.unwrap(),
+            RoomEvent::Premium(PremiumInfo {
+                status: PremiumStatus::Unknown(777),
+                expires_at: None
+            })
         ));
         room.set_background_mode(true).await.unwrap();
         room.set_recording_mode(true).await.unwrap();
@@ -2337,7 +2539,7 @@ mod tests {
         );
 
         let pm_peer = Arc::new(Mutex::new(MockRoomConnection {
-            responses: ["OK", "premium:1:2000000000"]
+            responses: ["OK", "premium:200:2000000000"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -2350,9 +2552,10 @@ mod tests {
         pm.request_premium().await.unwrap();
         assert!(matches!(
             pm.read_event().await.unwrap(),
-            PmEvent::Premium {
-                expires_at: 2_000_000_000
-            }
+            PmEvent::Premium(PremiumInfo {
+                status: PremiumStatus::Payer,
+                expires_at: Some(2_000_000_000)
+            })
         ));
         pm.set_background_mode(true).await.unwrap();
         pm.set_recording_mode(true).await.unwrap();

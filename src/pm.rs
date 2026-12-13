@@ -1,4 +1,17 @@
 //! Private-message framing without application-specific presentation.
+//!
+//! These functions construct frames locally. They do not authenticate, open a
+//! connection or establish delivery. Most applications should use
+//! [`crate::client::PmInbox`] and [`crate::client::PmHandle::send_message`].
+//!
+//! ```
+//! use chatango::pm::pm_message;
+//! use chatango::client::ClientError;
+//!
+//! let frame = pm_message(" Bot ", "Hello <world>")?;
+//! assert_eq!(frame, "msg:bot:<m v=\"1\">Hello &lt;world&gt;</m>\r\n");
+//! # Ok::<(), ClientError>(())
+//! ```
 
 use crate::client::ClientError;
 
@@ -14,6 +27,13 @@ pub fn escape_text(text: &str) -> String {
 }
 
 /// Constructs a text PM with the protocol's message envelope.
+/// The recipient is trimmed/lowercased and text is escaped without a style.
+///
+/// # Errors
+///
+/// Returns [`ClientError::InvalidCredentials`] for a blank recipient and
+/// [`ClientError::Protocol`] for empty content or a recipient containing frame
+/// delimiters. Success only means frame construction completed.
 pub fn pm_message(account: &str, message: &str) -> Result<String, ClientError> {
     if message.is_empty() {
         return Err(ClientError::Protocol);
@@ -23,6 +43,11 @@ pub fn pm_message(account: &str, message: &str) -> Result<String, ClientError> {
 
 /// Preserves complete caller-supplied PM markup, including its message envelope.
 /// Frame delimiters are encoded; the library adds no presentation tags.
+/// The caller is responsible for including the intended PM envelope and markup.
+///
+/// # Errors
+///
+/// Uses the same recipient and nonempty-content validation as [`pm_message`].
 pub fn pm_markup(account: &str, markup: &str) -> Result<String, ClientError> {
     let account = crate::canonical_name(account).ok_or(ClientError::InvalidCredentials)?;
     if account.contains([':', '\r', '\n', '\0']) || markup.is_empty() {

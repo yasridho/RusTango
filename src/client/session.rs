@@ -8,20 +8,54 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 
-/// Options shared by room and PM sessions. All buffers are bounded.
+/// Buffer, deadline and reconnect settings shared by room and PM sessions.
+///
+/// Defaults are 512 buffered events, 128 queued commands, ten-second operation
+/// deadlines, 90-second keepalives and reconnect delays from two to 30 seconds.
+/// Capacities and durations must be positive, and the maximum reconnect delay
+/// must be at least the initial delay. Invalid options return
+/// [`ClientError::InvalidSessionOptions`] before a connection is started.
+/// These settings do not change the [public HTTP limits](crate::client#independent-public-http-reads).
+///
+/// # Examples
+///
+/// ```
+/// use chatango::client::SessionOptions;
+/// use std::time::Duration;
+///
+/// let options = SessionOptions {
+///     operation_timeout: Duration::from_secs(20),
+///     reconnect: None, // Surface a connection failure instead of retrying it.
+///     ..SessionOptions::default()
+/// };
+/// assert_eq!(options.event_capacity, 512);
+/// ```
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
+    /// Maximum unread events. Overflow terminates the session; buffered events
+    /// remain readable before the terminal error.
     pub event_capacity: usize,
+    /// Capacity of the session command channel; callers wait within their deadline.
     pub command_capacity: usize,
     /// Includes queueing, writing and any required server response.
     pub operation_timeout: Duration,
+    /// Interval between protocol keepalives while the session is connected.
     pub keepalive_interval: Duration,
+    /// Retry policy for initial connection and later reconnection; `None` disables it.
+    /// Caller-supplied transports disable it regardless of this value.
     pub reconnect: Option<ReconnectOptions>,
 }
 
+/// Exponential reconnect delays, capped at [`Self::maximum_delay`].
+///
+/// Retries do not replay uncertain messages. Initial connections can keep
+/// retrying until success or cancellation; the session operation timeout applies
+/// to each connection attempt, not the entire retry sequence.
 #[derive(Clone, Debug)]
 pub struct ReconnectOptions {
+    /// Positive delay before the first retry, doubled after subsequent failures.
     pub initial_delay: Duration,
+    /// Upper bound on retry delays; must be at least the initial delay.
     pub maximum_delay: Duration,
 }
 
@@ -63,16 +97,29 @@ impl SessionOptions {
     }
 }
 
+/// Most recently observed lifecycle state of one room or PM session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionStatus {
+    /// The session can accept commands.
     Connected,
-    Reconnecting { attempt: u32, cause: ClientError },
-    Closed { cause: Option<ClientError> },
+    /// A replacement connection is being established; new commands fail as disconnected.
+    Reconnecting {
+        /// Zero while preparing to reconnect, then a one-based replacement attempt.
+        attempt: u32,
+        /// Failure that triggered replacement.
+        cause: ClientError,
+    },
+    /// The session has stopped and will not reconnect.
+    Closed {
+        /// Terminal failure, or `None` for an ordinary requested shutdown.
+        cause: Option<ClientError>,
+    },
 }
 
 /// A room message observed with a permanent server identifier. This is not a read receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivery {
+    /// Permanent server ID obtained from the matching room confirmation.
     pub server_id: String,
 }
 
@@ -83,12 +130,19 @@ pub struct PmSubmission;
 /// The most recently observed state of one room.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomState {
+    /// Room handle used by this session.
     pub name: String,
+    /// Authenticated account identity.
     pub account: String,
+    /// Server-reported room owner.
     pub owner: String,
+    /// This account's last observed room role.
     pub role: RoomRole,
+    /// Last server-reported user count.
     pub user_count: usize,
+    /// Last observed moderator records and permission masks.
     pub moderators: Vec<RoomModerator>,
+    /// Last observed room settings.
     pub settings: RoomSettings,
 }
 
@@ -115,6 +169,9 @@ pub struct SessionEvents<E> {
 }
 
 impl<E> SessionEvents<E> {
+    /// Waits for the next ordered event, draining available events before a
+    /// terminal error. The terminal result can be [`ClientError::Closed`] or the
+    /// session's recorded failure, including [`ClientError::EventBufferOverflow`].
     pub async fn read_event(&mut self) -> Result<E, ClientError> {
         loop {
             match self.receiver.try_recv() {
@@ -141,16 +198,20 @@ impl<E> SessionEvents<E> {
         }
     }
 
+    /// Waits up to `wait` for one event. [`ClientError::Timeout`] leaves the
+    /// session and buffered events available for a subsequent read.
     pub async fn read_event_timeout(&mut self, wait: Duration) -> Result<E, ClientError> {
         timeout(wait, self.read_event())
             .await
             .map_err(|_| ClientError::Timeout)?
     }
 
+    /// Returns the latest lifecycle state without waiting for an event.
     pub fn status(&self) -> ConnectionStatus {
         self.status.borrow().clone()
     }
 
+    /// Subscribes to lifecycle changes without taking ownership of the event stream.
     pub fn subscribe_status(&self) -> watch::Receiver<ConnectionStatus> {
         self.status.clone()
     }
@@ -182,6 +243,12 @@ impl Lifecycle {
     }
 }
 
+/// Cloneable command handle for one room, paired with a single event reader.
+///
+/// Obtain it from [`JoinedRoom::handle`] or [`JoinedRoom::split`]. Keep the paired
+/// reader active while sending commands. Sends are ordered within this room;
+/// other sessions progress independently. Control methods complete after their
+/// write, not after a server acknowledgement, unless explicitly documented.
 #[derive(Clone)]
 pub struct RoomHandle {
     commands: mpsc::Sender<RoomCommand>,
@@ -189,6 +256,11 @@ pub struct RoomHandle {
     lifecycle: Arc<Lifecycle>,
 }
 
+/// A joined room's handle and event reader, kept together for simple applications.
+///
+/// Use [`Self::split`] for concurrent sending and event handling, or clone
+/// [`Self::handle`] before entering a read loop. Dropping the event-reader half
+/// stops the session; cloning a handle does not create another connection.
 pub struct JoinedRoom {
     handle: RoomHandle,
     events: SessionEvents<RoomEvent>,
@@ -249,10 +321,22 @@ async fn connect_initial<T, F: std::future::Future<Output = Result<T, ClientErro
 }
 
 impl RoomSession {
+    /// Authenticates one account in one caller-supplied room using default options.
+    ///
+    /// Requires a running Tokio runtime. With default reconnection enabled, initial
+    /// transport failures are retried until success or cancellation; authentication
+    /// rejection is returned. Use [`Self::login_with_options`] to disable retry, or
+    /// wrap the future in a caller-selected deadline. Call [`Self::join`] next.
     pub async fn login(room: &str, account: &str, password: &str) -> Result<Self, ClientError> {
         Self::login_with_options(room, account, password, SessionOptions::default()).await
     }
 
+    /// Authenticates with explicit buffer, timeout and retry settings.
+    ///
+    /// Returns [`ClientError::InvalidSessionOptions`] before networking if options
+    /// are invalid. The operation deadline bounds each connection attempt; enabled
+    /// reconnect can make the overall login wait longer. Credentials are retained
+    /// by this session's connection factory for reconnect.
     pub async fn login_with_options(
         room: &str,
         account: &str,
@@ -291,6 +375,11 @@ impl RoomSession {
         .await
     }
 
+    /// Authenticates over a caller-supplied transport with explicit options.
+    ///
+    /// The transport receives credentials and must honor read/write deadlines.
+    /// Reconnect is disabled even if enabled in `options`; the library has no
+    /// factory to replace the supplied connection.
     pub async fn login_over_with_options(
         connection: impl RoomConnection + 'static,
         room: &str,
@@ -313,6 +402,11 @@ impl RoomSession {
         })
     }
 
+    /// Consumes authenticated room state and finishes initial room setup.
+    ///
+    /// Returns a driven [`JoinedRoom`] with a command handle and bounded event
+    /// reader. Connection failures during setup follow the configured reconnect
+    /// policy. Keep its event reader active once the joined session is returned.
     pub async fn join(self) -> Result<JoinedRoom, ClientError> {
         let first = timeout(
             self.options.operation_timeout,
@@ -347,6 +441,11 @@ impl RoomSession {
         Ok(start_room(room, self.factory, self.options))
     }
 
+    /// Authenticates briefly to observe room access and moderation state.
+    ///
+    /// Closes the inspection socket without joining its history stream. This is
+    /// an authenticated socket operation, distinct from [`Self::metadata`]'s
+    /// credential-free HTTP title/description read.
     pub async fn inspect(
         room: &str,
         account: &str,
@@ -355,40 +454,62 @@ impl RoomSession {
         protocol::RoomSession::inspect(room, account, password).await
     }
 
+    /// Reads public room title/description over HTTPS without joining the room.
+    ///
+    /// The room is trimmed and lowercased. Uses the [public HTTP limits](crate::client#independent-public-http-reads).
+    /// Invalid handles or malformed/placeholder XML return [`ClientError::Protocol`];
+    /// HTTP/network failures, deadlines and oversized bodies remain typed errors.
     pub async fn metadata(room: &str) -> Result<RoomMetadata, ClientError> {
         protocol::RoomSession::metadata(room).await
     }
 
+    /// Closes this authenticated socket without joining or starting its event driver.
     pub async fn close(self) {
         self.inner.close().await;
     }
 }
 
 impl JoinedRoom {
+    /// Clones this room's command handle without creating another connection.
     pub fn handle(&self) -> RoomHandle {
         self.handle.clone()
     }
+    /// Consumes the wrapper into a cloneable handle and one ordered event reader.
+    ///
+    /// Keep the reader active independently of commands; dropping it stops the session.
     pub fn split(self) -> (RoomHandle, SessionEvents<RoomEvent>) {
         (self.handle, self.events)
     }
+    /// Returns the last observed room snapshot; it does not request a server refresh.
     pub fn state(&self) -> RoomState {
         self.handle.state()
     }
+    /// Returns the latest connection/reconnect/closed state.
     pub fn status(&self) -> ConnectionStatus {
         self.handle.status()
     }
+    /// Receives the next room event. See [`SessionEvents::read_event`] for shutdown
+    /// and overflow behavior.
     pub async fn read_event(&mut self) -> Result<RoomEvent, ClientError> {
         self.events.read_event().await
     }
+    /// Receives one event within `wait`; a read timeout does not close the session.
     pub async fn read_event_timeout(&mut self, wait: Duration) -> Result<RoomEvent, ClientError> {
         self.events.read_event_timeout(wait).await
     }
+    /// Sends plain text and awaits a permanent server confirmation.
+    ///
+    /// See [`RoomHandle::send`] for ordering, matching and uncertain-delivery behavior.
     pub async fn send(&self, message: &str) -> Result<Delivery, ClientError> {
         self.handle.send(message).await
     }
+    /// Sends caller-supplied Chatango markup and awaits room confirmation.
+    ///
+    /// See [`RoomHandle::send_markup`]. This does not apply saved message styles.
     pub async fn send_markup(&self, message: &str) -> Result<Delivery, ClientError> {
         self.handle.send_markup(message).await
     }
+    /// Stops the driver and closes the connection shared by all handle clones.
     pub async fn close(self) {
         self.handle.close().await;
     }
@@ -398,12 +519,17 @@ impl JoinedRoom {
 /// `request_*` form: the write completes here and the reply remains a typed event.
 /// Room sends are different: they wait for a matching permanently identified echo.
 impl RoomHandle {
+    /// Returns the last observed snapshot without making a network request.
     pub fn state(&self) -> RoomState {
         self.state.borrow().clone()
     }
+    /// Returns the latest lifecycle state without consuming an event.
     pub fn status(&self) -> ConnectionStatus {
         self.lifecycle.status.borrow().clone()
     }
+    /// Requests shutdown and waits for the shared session driver to stop.
+    ///
+    /// All cloned handles refer to this same session and become unusable afterward.
     pub async fn close(&self) {
         self.lifecycle.close().await;
     }
@@ -412,9 +538,19 @@ impl RoomHandle {
     /// Matching uses the authenticated account and visible text, then the server's
     /// provisional/permanent ID pair. It cannot distinguish an identical message
     /// concurrently posted by another connection of the same account.
+    ///
+    /// Text is escaped without choosing a style. Keep the paired event reader
+    /// active while this future waits. [`ClientError::DeliveryUnknown`] means the
+    /// message was written but unconfirmed; it is not automatically resent.
+    /// Queueing/pacing/confirmation share the session operation deadline.
     pub async fn send(&self, message: &str) -> Result<Delivery, ClientError> {
         self.send_inner(message, false).await
     }
+    /// Sends complete caller-supplied Chatango room markup.
+    ///
+    /// Uses the ordering and confirmation semantics of [`Self::send`]. Protocol
+    /// frame delimiters are encoded, but the library does not choose fonts/colors
+    /// or sanitize this markup for use in another application's HTML.
     pub async fn send_markup(&self, message: &str) -> Result<Delivery, ClientError> {
         self.send_inner(message, true).await
     }
@@ -455,25 +591,43 @@ impl RoomHandle {
         receiver.await.map_err(|_| ClientError::Closed)?
     }
 
+    /// Requests deletion of a permanent room message ID.
+    ///
+    /// Requires room authorization. Completion means the command write succeeded;
+    /// observe [`RoomEvent::MessageDeleted`] for the corresponding server event.
     pub async fn delete_message(&self, id: &str) -> Result<(), ClientError> {
         self.execute(RoomAction::Delete(id.into())).await
     }
+    /// Requests removal of messages addressed by the target's moderation evidence.
+    ///
+    /// Requires room authorization; completion is a command write, not deletion confirmation.
     pub async fn clear_user(&self, target: &ModerationTarget) -> Result<(), ClientError> {
         self.execute(RoomAction::ClearUser(target.clone())).await
     }
+    /// Requests a ban using server-supplied moderation evidence for the target.
+    ///
+    /// Requires room authorization. Observe ban events separately from write completion.
     pub async fn ban_user(&self, target: &ModerationTarget) -> Result<(), ClientError> {
         self.execute(RoomAction::Ban(target.clone())).await
     }
+    /// Requests removal of the ban identified by this server ban record.
     pub async fn unban_user(&self, record: &BanRecord) -> Result<(), ClientError> {
         self.execute(RoomAction::Unban(record.clone())).await
     }
+    /// Requests clearing room messages, subject to the account's moderation permission.
     pub async fn clear_all(&self) -> Result<(), ClientError> {
         self.execute(RoomAction::ClearAll).await
     }
+    /// Creates a moderator with [`ModeratorPermissions::MODERATOR_DEFAULT`].
+    ///
+    /// Requires permission to edit moderators. Completion confirms the write only.
     pub async fn add_moderator(&self, account: &str) -> Result<(), ClientError> {
         self.create_moderator(account, ModeratorPermissions::MODERATOR_DEFAULT)
             .await
     }
+    /// Creates a moderator with an explicitly selected, validated permission mask.
+    ///
+    /// Invalid permission dependencies return [`ClientError::InvalidModeratorPermissions`].
     pub async fn create_moderator(
         &self,
         account: &str,
@@ -482,6 +636,9 @@ impl RoomHandle {
         self.execute(RoomAction::CreateModerator(account.into(), permissions))
             .await
     }
+    /// Writes the complete permission mask for an existing moderator.
+    ///
+    /// The library validates mask dependencies before sending the command.
     pub async fn update_moderator(
         &self,
         account: &str,
@@ -490,6 +647,10 @@ impl RoomHandle {
         self.execute(RoomAction::UpdateModerator(account.into(), permissions))
             .await
     }
+    /// Changes one permission using Chatango's permission-dependency rules.
+    ///
+    /// Enabling or disabling a permission can change dependent bits as documented
+    /// on [`ModeratorPermissions::set`].
     pub async fn set_moderator_permission(
         &self,
         account: &str,
@@ -503,34 +664,57 @@ impl RoomHandle {
         ))
         .await
     }
+    /// Requests removal of a moderator; requires permission to edit moderators.
     pub async fn remove_moderator(&self, account: &str) -> Result<(), ClientError> {
         self.execute(RoomAction::RemoveModerator(account.into()))
             .await
     }
+    /// Writes a ban-list request; results arrive as [`RoomEvent::BanList`].
     pub async fn request_ban_list(&self) -> Result<(), ClientError> {
         self.execute(RoomAction::BanList).await
     }
+    /// Writes a configured-word-list request; read [`RoomEvent::BannedWords`] for results.
     pub async fn request_banned_words(&self) -> Result<(), ClientError> {
         self.execute(RoomAction::BannedWords).await
     }
+    /// Writes a rate-limit query; server pacing information arrives in [`RoomEvent::RateLimit`].
     pub async fn request_rate_limit(&self) -> Result<(), ClientError> {
         self.execute(RoomAction::RateLimit).await
     }
+    /// Requests a fresh premium status for this session's authenticated account.
+    ///
+    /// Completes after writing Chatango's force-check request. Read
+    /// [`RoomEvent::Premium`] for the [`PremiumInfo`] result. Use
+    /// [`crate::client::premium_status`] for an independent public account lookup.
     pub async fn request_premium(&self) -> Result<(), ClientError> {
         self.execute(RoomAction::Premium).await
     }
+    /// Writes the session's `msgbg` preference, subject to server entitlement checks.
+    ///
+    /// This does not fetch or apply a [`MessageStyle`] or edit saved background metadata.
     pub async fn set_background_mode(&self, enabled: bool) -> Result<(), ClientError> {
         self.execute(RoomAction::Background(enabled)).await
     }
+    /// Writes Chatango's `msgmedia` session flag.
+    ///
+    /// This does not change [`MessageBackground::recording_revision`] or perform
+    /// local audio/video recording.
     pub async fn set_recording_mode(&self, enabled: bool) -> Result<(), ClientError> {
         self.execute(RoomAction::Recording(enabled)).await
     }
+    /// Writes a participant-list request; consume [`RoomEvent::Participants`].
     pub async fn request_participants(&self) -> Result<(), ClientError> {
         self.execute(RoomAction::Participants).await
     }
+    /// Requests twenty older messages with a caller-selected correlation ID.
+    ///
+    /// Completion/throttling events carry that ID; individual history messages and
+    /// exhaustion do not. Request one batch at a time and consume history events;
+    /// this method's completion confirms only the command write.
     pub async fn request_history(&self, request_id: u32) -> Result<(), ClientError> {
         self.execute(RoomAction::History(request_id)).await
     }
+    /// Writes an announcement-settings query; consume [`RoomEvent::AnnouncementSettings`].
     pub async fn request_announcement(&self) -> Result<(), ClientError> {
         self.execute(RoomAction::Announcement).await
     }
@@ -1027,12 +1211,23 @@ async fn run_room(
     let _ = timeout(options.operation_timeout, room.close()).await;
 }
 
+/// Cloneable command and lookup handle for one PM connection.
+///
+/// Keep the paired [`SessionEvents<PmEvent>`] reader active. Requests are matched
+/// by reply family and account: same-key requests wait their turn, while queries
+/// for other accounts can progress. A timed-out written query causes connection
+/// replacement before the reply key is reused, preventing stale-response matches.
+/// Sends return [`PmSubmission`], not a recipient delivery acknowledgement.
 #[derive(Clone)]
 pub struct PmHandle {
     commands: mpsc::Sender<PmCommand>,
     lifecycle: Arc<Lifecycle>,
 }
 
+/// A connected PM session's command handle and single event reader.
+///
+/// PM login is independent of rooms. Use [`Self::split`] to keep receiving events
+/// while cloned handles send messages or await account/contact queries.
 pub struct PmInbox {
     handle: PmHandle,
     events: SessionEvents<PmEvent>,
@@ -1061,6 +1256,10 @@ impl PmInbox {
         Self::login_with_options(account, password, SessionOptions::default()).await
     }
 
+    /// Connects directly to PM with explicit buffer, deadline and retry settings.
+    ///
+    /// Initial transport failures can retry while reconnect is enabled. Credentials
+    /// are retained for reconnect; no room is opened by this operation.
     pub async fn login_with_options(
         account: &str,
         password: &str,
@@ -1091,21 +1290,32 @@ impl PmInbox {
         Ok(start_pm(inbox, None, options))
     }
 
+    /// Clones this PM session's command/query handle without opening another socket.
     pub fn handle(&self) -> PmHandle {
         self.handle.clone()
     }
+    /// Consumes the wrapper into its handle and one ordered event reader.
+    ///
+    /// Keep the reader active while handles send or await correlated replies.
     pub fn split(self) -> (PmHandle, SessionEvents<PmEvent>) {
         (self.handle, self.events)
     }
+    /// Returns the latest lifecycle state without consuming a PM event.
     pub fn status(&self) -> ConnectionStatus {
         self.handle.status()
     }
+    /// Receives the next PM event; buffered events precede terminal failures.
     pub async fn read_event(&mut self) -> Result<PmEvent, ClientError> {
         self.events.read_event().await
     }
+    /// Receives a PM event within `wait`; timeout leaves the session available.
     pub async fn read_event_timeout(&mut self, wait: Duration) -> Result<PmEvent, ClientError> {
         self.events.read_event_timeout(wait).await
     }
+    /// Sends escaped text to a caller-supplied account.
+    ///
+    /// Returns after the write completes; see [`PmHandle::send_message`] for the
+    /// absence of positive delivery acknowledgement.
     pub async fn send_message(
         &self,
         account: &str,
@@ -1113,6 +1323,7 @@ impl PmInbox {
     ) -> Result<PmSubmission, ClientError> {
         self.handle.send_message(account, message).await
     }
+    /// Writes complete caller-supplied PM markup. See [`PmHandle::send_markup`].
     pub async fn send_markup(
         &self,
         account: &str,
@@ -1120,6 +1331,7 @@ impl PmInbox {
     ) -> Result<PmSubmission, ClientError> {
         self.handle.send_markup(account, markup).await
     }
+    /// Stops the PM driver and closes the connection shared by all handle clones.
     pub async fn close(self) {
         self.handle.close().await;
     }
@@ -1214,9 +1426,11 @@ impl PmCommand {
 }
 
 impl PmHandle {
+    /// Returns this PM session's latest lifecycle state.
     pub fn status(&self) -> ConnectionStatus {
         self.lifecycle.status.borrow().clone()
     }
+    /// Requests shutdown and waits for the shared PM driver to stop.
     pub async fn close(&self) {
         self.lifecycle.close().await;
     }
@@ -1257,7 +1471,12 @@ impl PmHandle {
         receiver.await.map_err(|_| ClientError::Closed)?
     }
 
-    /// Completes when the write succeeds; it does not wait for a nonexistent PM receipt.
+    /// Writes escaped plain text and returns [`PmSubmission`] after write completion.
+    ///
+    /// Chatango provides no positive PM delivery receipt. Success does not prove
+    /// that the recipient received/read the message, and a write failure is not
+    /// proof that the server received nothing. Any later server notices remain
+    /// events. The paired event reader must stay active.
     pub async fn send_message(
         &self,
         account: &str,
@@ -1277,18 +1496,33 @@ impl PmHandle {
             .await?;
         Ok(PmSubmission)
     }
+    /// Awaits a correlated presence reply and discards its returned value.
+    ///
+    /// Unlike room `request_*` writes, this waits for the reply. Use
+    /// [`Self::get_presence`] to receive it directly; the event stream remains available.
     pub async fn request_presence(&self, account: &str) -> Result<(), ClientError> {
         self.get_presence(account).await.map(|_| ())
     }
+    /// Writes a premium query for the connected account; consume [`PmEvent::Premium`].
+    ///
+    /// Write completion does not wait for that reply. Use
+    /// [`crate::client::premium_status`] for a separate public HTTP lookup.
     pub async fn request_premium(&self) -> Result<(), ClientError> {
         self.execute(PmAction::Premium).await
     }
+    /// Writes the PM `msgbg` preference, subject to server entitlement checks.
     pub async fn set_background_mode(&self, enabled: bool) -> Result<(), ClientError> {
         self.execute(PmAction::Background(enabled)).await
     }
+    /// Writes the PM `msgmedia` preference without performing local recording.
     pub async fn set_recording_mode(&self, enabled: bool) -> Result<(), ClientError> {
         self.execute(PmAction::Recording(enabled)).await
     }
+    /// Awaits the account-addressability result from Chatango's PM `connect` exchange.
+    ///
+    /// Returns [`AccountLookup`], retaining registered, not-found and invalid outcomes.
+    /// This starts a protocol lookup on the authenticated PM connection; it is not
+    /// an HTTP profile scrape or an instruction to send a private message.
     pub async fn lookup_account(&self, account: &str) -> Result<AccountLookup, ClientError> {
         match self
             .request(PmRequest::Lookup(account.to_lowercase()))
@@ -1298,6 +1532,10 @@ impl PmHandle {
             _ => Err(ClientError::Protocol),
         }
     }
+    /// Awaits presence for the requested account using the PM presence protocol.
+    ///
+    /// A timeout or unrecognized reply remains an error, not an offline result.
+    /// Activity fields retain their documented units in [`Presence`].
     pub async fn get_presence(&self, account: &str) -> Result<Presence, ClientError> {
         match self
             .request(PmRequest::Presence(account.to_lowercase()))
@@ -1307,12 +1545,16 @@ impl PmHandle {
             _ => Err(ClientError::Protocol),
         }
     }
+    /// Awaits the current PM friend-list snapshot without adding or removing contacts.
     pub async fn list_contacts(&self) -> Result<Vec<PmContact>, ClientError> {
         match self.request(PmRequest::Contacts).await? {
             PmReply::Contacts(value) => Ok(value),
             _ => Err(ClientError::Protocol),
         }
     }
+    /// Adds an account to the authenticated account's PM friend list and awaits its reply.
+    ///
+    /// This changes server-side contact state; it is not a read-only presence lookup.
     pub async fn add_contact(&self, account: &str) -> Result<PmContact, ClientError> {
         match self
             .request(PmRequest::AddContact(account.to_lowercase()))
@@ -1322,6 +1564,9 @@ impl PmHandle {
             _ => Err(ClientError::Protocol),
         }
     }
+    /// Removes an account from the PM friend list and awaits the matching reply.
+    ///
+    /// This changes server-side contact state and is not automatically retried on failure.
     pub async fn remove_contact(&self, account: &str) -> Result<(), ClientError> {
         match self
             .request(PmRequest::RemoveContact(account.to_lowercase()))

@@ -2,6 +2,19 @@
 //!
 //! Routing follows the Chatango widget's shard weights and official digest overrides.
 //! Outgoing messages contain only caller-supplied content and protocol framing.
+//!
+//! These are pure helpers: they do not connect, generate a fresh message ID or
+//! wait for confirmation. Most applications should use [`crate::client::RoomSession`]
+//! and [`crate::client::RoomHandle::send`] instead. Use the framing functions
+//! when owning a trusted transport; a completed frame is not a delivery receipt.
+//!
+//! ```
+//! use chatango::room::{room_message, SendError};
+//!
+//! let frame = room_message("a1", "0", "Hello <world>")?;
+//! assert_eq!(frame, "bm:a1:0:Hello &lt;world&gt;\r\n");
+//! # Ok::<(), SendError>(())
+//! ```
 
 mod overrides;
 use overrides::SHARD_OVERRIDES;
@@ -77,17 +90,30 @@ const WEIGHTS: &[(&str, u16)] = &[
     ("84", 116),
 ];
 
+/// Local room-routing or outgoing-frame validation failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendError {
+    /// The normalized room name was empty.
     EmptyRoom,
+    /// Room characters were outside ASCII letters, digits, hyphen and underscore.
     InvalidRoom,
+    /// Channel was not a decimal `u32` string.
     InvalidChannel,
+    /// Routing could not compute its digest table key.
     RoutingDigestUnavailable,
+    /// Client ID was not one to four lowercase base36 characters.
     InvalidClientId,
+    /// Text or markup was empty.
     EmptyMessage,
 }
 
 /// Selects the WebSocket host for a room before opening a connection.
+/// The room is trimmed/lowercased and routed using the official weighted table
+/// and digest overrides, without application-specific room assignments.
+///
+/// # Errors
+///
+/// Returns [`SendError::EmptyRoom`] or [`SendError::InvalidRoom`] for invalid input.
 pub fn room_host(room: &str) -> Result<String, SendError> {
     let normalized = room.trim().to_lowercase();
     if normalized.is_empty() {
@@ -106,6 +132,12 @@ pub fn room_host(room: &str) -> Result<String, SendError> {
 
 /// Constructs one widget-compatible post-login room send. The caller supplies
 /// a fresh lowercase base36 identifier and an explicit channel.
+/// Text is escaped using [`escape_text`]; no font or color is selected.
+///
+/// # Errors
+///
+/// Returns [`SendError::InvalidClientId`], [`SendError::InvalidChannel`] or
+/// [`SendError::EmptyMessage`] if the supplied fields fail validation.
 pub fn room_message(client_id: &str, channel: &str, message: &str) -> Result<String, SendError> {
     room_markup(client_id, channel, &escape_text(message))
 }
@@ -128,6 +160,10 @@ pub fn escape_text(message: &str) -> String {
 ///
 /// Unlike [`room_message`], this preserves formatting tags. Frame delimiters
 /// are still encoded so content cannot inject a second protocol command.
+///
+/// # Errors
+///
+/// Uses the same client-ID, channel and nonempty-content validation as [`room_message`].
 pub fn room_markup(client_id: &str, channel: &str, message: &str) -> Result<String, SendError> {
     if !is_client_id(client_id) {
         return Err(SendError::InvalidClientId);

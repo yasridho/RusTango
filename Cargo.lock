@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "chatango"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -102,6 +102,7 @@ dependencies = [
  "native-tls",
  "reqwest",
  "rustls",
+ "serde_json",
  "tokio",
  "tokio-tungstenite",
  "webpki-roots 0.26.11",

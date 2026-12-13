@@ -1,4 +1,9 @@
 //! Chatango room and private-message protocol types, framing, and asynchronous sessions.
+//!
+//! Start with [`client`] for sessions, public account metadata and resource URLs.
+//! [`room`] and [`pm`] provide local framing helpers for custom integrations;
+//! they perform no network I/O. The types at the crate root preserve incoming
+//! message data and support applications that decode their own socket streams.
 #![doc = include_str!("../README.md")]
 
 use std::collections::{HashMap, VecDeque};
@@ -12,13 +17,32 @@ pub mod room;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_PENDING_MESSAGE_IDS: usize = 1024;
 
+/// Raw frame bytes or a recognized message payload could not be decoded.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameError {
+    /// A buffered frame exceeded [`MAX_FRAME_BYTES`].
     TooLarge,
+    /// A complete frame contained invalid UTF-8.
     InvalidUtf8,
+    /// A recognized message frame had missing or invalid required fields.
     Malformed,
 }
 
+/// Incrementally splits transport bytes into NUL-terminated UTF-8 text frames.
+///
+/// Use this when owning a raw transport; high-level [`client`] sessions already
+/// manage their receive path. Partial frames are buffered, completed frames have
+/// trailing CR/LF removed, and commands are not interpreted here.
+///
+/// # Examples
+///
+/// ```
+/// use chatango::FrameDecoder;
+///
+/// let mut decoder = FrameDecoder::default();
+/// assert!(decoder.push(b"premium:2").unwrap().is_empty());
+/// assert_eq!(decoder.push(b"10\r\n\0").unwrap(), ["premium:210"]);
+/// ```
 #[derive(Default)]
 pub struct FrameDecoder {
     pending: Vec<u8>,
@@ -26,6 +50,12 @@ pub struct FrameDecoder {
 
 impl FrameDecoder {
     /// Feed bytes from either room or PM transport. Frames are NUL delimited.
+    ///
+    /// # Errors
+    ///
+    /// Oversized frames return [`FrameError::TooLarge`]; invalid text returns
+    /// [`FrameError::InvalidUtf8`]. A failed batch may already have consumed
+    /// bytes, so retrying the same input is not a safe recovery strategy.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, FrameError> {
         let mut frames = Vec::new();
         for segment in bytes.split_inclusive(|byte| *byte == 0) {
@@ -51,29 +81,46 @@ impl FrameDecoder {
     }
 }
 
+/// Message-level results from [`RoomMessages`] and [`parse_pm`].
+/// High-level sessions wrap these distinctions in room/PM event streams.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ChatEvent {
+    /// A live room message, possibly with a provisional server ID.
     LiveRoom(RoomMessage),
+    /// A permanent-ID update to an already delivered live message.
     RoomMessageConfirmed(RoomMessageConfirmation),
+    /// A historical room message.
     RoomHistory(RoomMessage),
+    /// An incoming live private message.
     LivePm(PmMessage),
+    /// An incoming PM stored by Chatango while the recipient was offline.
     OfflinePm(PmMessage),
 }
 
+/// ID correlation for an already delivered room message; do not deliver its body twice.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RoomMessageConfirmation {
+    /// Room in which the message was observed.
     pub room: String,
+    /// The provisional ID used before confirmation.
     pub provisional_id: String,
+    /// The permanent ID supplied by the server.
     pub server_id: String,
     /// The original live message with its permanent server ID.
     pub message: Box<RoomMessage>,
 }
 
+/// Decoded room content with original presentation and moderation evidence.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RoomMessage {
+    /// Room associated with this message.
     pub room: String,
+    /// Canonical sender identity, including temporary/anonymous identity markers.
     pub sender: String,
+    /// Decoded visible text; escape it when embedding it in application HTML.
     pub body: String,
+    /// Permanent ID for history/confirmed messages, or a `~`-prefixed provisional
+    /// ID while a live message awaits its confirmation update.
     pub server_id: String,
     /// Original server message time, when present and valid on the wire.
     pub sent_at: Option<SystemTime>,
@@ -83,6 +130,7 @@ pub struct RoomMessage {
     pub evidence: MessageEvidence,
 }
 
+/// Original room presentation data. Raw markup is not sanitized application HTML.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RoomMessageSource {
     /// Original account spelling (the lookup identity remains normalized).
@@ -93,17 +141,24 @@ pub struct RoomMessageSource {
     pub flags: Option<u32>,
 }
 
+/// Server evidence used to address moderation operations.
+/// IP/session evidence may be sensitive; avoid routine logging or persistence.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MessageEvidence {
+    /// Sender IP evidence, when exposed to this connection.
     pub ip: Option<String>,
+    /// Session-related sender evidence supplied with the message.
     pub session_id: Option<String>,
     /// Opaque per-message identifier required by Chatango moderation commands.
     pub moderation_id: Option<String>,
 }
 
+/// Decoded incoming private-message content; this is not an outgoing receipt.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PmMessage {
+    /// Canonical account or anonymous sender identity.
     pub sender: String,
+    /// Visible text decoded without application-specific filtering.
     pub body: String,
     /// Original server time when the PM frame contains a valid timestamp.
     pub sent_at: Option<SystemTime>,
@@ -111,13 +166,16 @@ pub struct PmMessage {
     pub source: Option<PmMessageSource>,
 }
 
+/// Original sender and presentation fields from an incoming PM frame.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PmMessageSource {
     /// Original spelling of the sender field used for the lookup identity.
     pub sender: String,
     /// The original display-name field, when present on the wire.
     pub display_name: Option<String>,
+    /// Original Chatango markup; untrusted when rendered in another application.
     pub markup: String,
+    /// Original numeric message flags when parsable from the wire.
     pub flags: Option<u32>,
 }
 
@@ -132,6 +190,10 @@ pub struct RoomMessages {
 }
 
 impl RoomMessages {
+    /// Accepts one room message/confirmation frame and updates ID correlation.
+    ///
+    /// Unrelated commands and confirmations held for a future message return
+    /// `Ok(None)`. A recognized invalid frame returns [`FrameError::Malformed`].
     pub fn accept(&mut self, room: &str, frame: &str) -> Result<Option<ChatEvent>, FrameError> {
         self.parse(room, frame, false)
     }
@@ -258,6 +320,7 @@ impl RoomMessages {
         }
     }
 
+    /// Discards connection-specific ID correlation before using a replacement socket.
     pub fn clear_on_disconnect(&mut self) {
         self.pending.clear();
         self.pending_order.clear();
@@ -278,6 +341,14 @@ fn message_timestamp(value: &str) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(seconds).ok()?)
 }
 
+/// Parses one incoming live `msg` or stored `msgoff` PM frame.
+///
+/// Other commands return `Ok(None)`. Presence/contact parsing belongs to the
+/// complete [`client::PmInbox`] event stream.
+///
+/// # Errors
+///
+/// Recognized messages with missing fields or identity return [`FrameError::Malformed`].
 pub fn parse_pm(frame: &str) -> Result<Option<ChatEvent>, FrameError> {
     let (command, rest) = frame.split_once(':').unwrap_or((frame, ""));
     if command != "msg" && command != "msgoff" {
@@ -310,6 +381,8 @@ fn nonempty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// Trims and lowercases an identity, returning `None` for blank input.
+/// This does not validate handle characters, registration or room membership.
 pub fn canonical_name(value: &str) -> Option<String> {
     let name = value.trim();
     (!name.is_empty()).then(|| name.to_lowercase())

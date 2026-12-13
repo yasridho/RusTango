@@ -68,6 +68,7 @@ fn error_name(error: ClientError) -> String {
         ClientError::EventBufferOverflow => "room event consumer fell behind".into(),
         ClientError::QueueFull => "room command queue is full".into(),
         ClientError::InvalidSessionOptions => "invalid session options".into(),
+        ClientError::ResponseTooLarge { limit } => format!("response exceeds {limit} bytes"),
     }
 }
 

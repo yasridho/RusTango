@@ -7,6 +7,23 @@ keepalives, and optional reconnection. The caller supplies a Tokio runtime.
 A slow room does not stop another room or PM. Bot commands, authorization policy,
 presentation choices, and persistence belong to the application.
 
+Read the [API documentation](https://yasridho.github.io/RusTango/chatango/) for
+module guides, examples, and the full public interface.
+
+## Documentation
+
+The hosted documentation follows `main`. The `Documentation` GitHub Actions
+workflow checks the rustdoc examples, builds the API reference with warnings
+treated as errors, and deploys it to GitHub Pages after each push to `main`.
+It can also be run manually from the Actions tab. Pull requests check rustdoc
+through CI without publishing it.
+
+For a new repository, select **Settings → Pages → Build and deployment → Source →
+GitHub Actions** once, then run the `Documentation` workflow or push to `main`.
+Subsequent deployments use GitHub's built-in token; no extra secret is needed.
+
+To read the documentation locally, run `cargo doc --no-deps --lib --open`.
+
 ## Use from another project
 
 Add the library from GitHub (the Cargo package and Rust import remain `chatango`):
@@ -23,7 +40,7 @@ your application and use `chatango = { path = "../RusTango" }` instead.
 
 No environment variables are needed by the library: accounts, passwords, room
 names, and session options are explicit arguments. The optional command-line
-example reads the sample configuration in [`.env.example`](.env.example).
+example reads the sample configuration in [`.env.example`](https://github.com/yasridho/RusTango/blob/main/.env.example).
 
 The API is pre-1.0. Room delivery confirmation and PM submission have different
 guarantees, described below. This is an independent client, not an official
@@ -188,7 +205,7 @@ provide `status()`, and event readers provide `subscribe_status()`.
 
 Typed room operations cover moderation, participants, history, announcements,
 premium status, and room settings. Moderator permission rules and wire escaping
-stay in the library. Methods named `request_*` write a request and expose its reply
+stay in the library. Room methods named `request_*` write a request and expose its reply
 through events; completion of that write is not a server acknowledgement.
 
 `request_history(request_id)` requests twenty older messages. History, completion,
@@ -205,6 +222,92 @@ settings are room content, separate from participant messages.
 
 `user_profile`, `message_background`, `language_pack`, and room metadata reads use
 asynchronous HTTPS. The library does not depend on a bot application or its database.
+
+## Public account metadata and resource URLs
+
+`premium_status(account)` and `message_style(account)` are independent async HTTP
+reads. They need no room, PM login, credentials, or environment configuration.
+Public reads share a connection pool and at most 16 concurrent requests. Each
+request has a ten-second deadline including capacity waiting and body reads,
+at most three redirects, and a 1 MiB response limit. Cancelling a read releases
+its capacity. No room command queue or PM reply family is used.
+
+```no_run
+use chatango::client::{
+    message_style, premium_status, profile_resources, uploaded_image_urls,
+    ClientError, PremiumStatus, UploadedImageUrls,
+};
+
+async fn inspect_account(account: &str) -> Result<(), ClientError> {
+    let (premium, saved_style) = tokio::try_join!(
+        premium_status(account),
+        message_style(account),
+    )?;
+
+    if premium.status == PremiumStatus::GiftRecipient {
+        // Chatango reports active gifted premium. Expiration may still be absent.
+    }
+    let _known_active_state = premium.status.is_active(); // Option<bool>
+    let _expiration_unix_seconds = premium.expires_at;
+
+    // This explicitly chooses Chatango defaults when no saved file is available.
+    // Reading preferences never changes formatting on outgoing sends.
+    let _style = saved_style.unwrap_or_default();
+    let _resources = profile_resources(account)?; // Pure URL construction.
+    Ok(())
+}
+
+let images = uploaded_image_urls("bot", "23")?;
+assert_eq!(UploadedImageUrls::from_url(&images.thumbnail_url), Some(images));
+# Ok::<(), ClientError>(())
+```
+
+`PremiumInfo` retains the server category and optional whole Unix-second expiry.
+Payer (`200`) and gift recipient (`210`) are active. Never-premium (`100`) and
+expired payer/gift recipient (`101`/`111`) are inactive. Unavailable (`0`) and
+unknown codes have an unknown active state. `status.code()` preserves the numeric
+value. Missing or zero expiry is `None`; it does not mean lifetime premium. Socket
+events use the same value in `RoomEvent::Premium(info)` and `PmEvent::Premium(info)`.
+
+`message_style` returns `None` for HTTP 404 or the content service's JPEG
+placeholder, including an HTTP 200 JPEG at a `.json` URL. Valid JSON is merged
+over Chatango's defaults with known field types checked and additional fields
+retained. Malformed JSON, HTML errors, other HTTP errors and network failures stay
+errors. The library never silently applies these settings to a room or PM send.
+
+`profile_resources` builds canonical mini-profile, full-image, thumbnail,
+message-style, background and stylesheet URLs. It normalizes the caller's handle
+and applies Chatango's special sharding rule. Full images use `fp.chatango.com`;
+other profile resources use `ust.chatango.com`. URLs describe locations, not a
+guarantee that a resource exists or is enabled.
+
+`uploaded_image_urls` uses the separate upload path and retains decimal image IDs
+exactly. `UploadedImageUrls::from_url` accepts canonical thumbnail or full-size
+upload URLs and returns the HTTPS pair. It rejects other hosts, credentials,
+nondefault ports, query strings, fragments and mismatched account initials.
+
+`MessageBackground::recording_revision` retains the positive `hasrec` value, with
+missing or zero represented by `None`. Its stored units are not assumed, so it is
+not automatically converted to a date or recording-enabled flag.
+
+### Migrating from 0.1 to 0.2
+
+Replace `Premium { expires_at }` event matches with `Premium(info)`, then read
+`info.status` and `info.expires_at`. Replace `MessageBackground::has_recording`
+with `recording_revision`; the old boolean discarded timestamp metadata. Public
+reads can now return `ClientError::ResponseTooLarge { limit }`.
+
+The [optional capability assessment](https://github.com/yasridho/RusTango/blob/main/ROADMAP.md) records what remains separate
+from these public reads and which protocol details still need verification.
+
+To run the read-only live metadata check, provide a public account that has
+profile and background metadata:
+
+```sh
+BOT_PROFILE_ACCOUNT=your_account cargo test --test live_metadata -- --ignored
+```
+
+This test reads the account from the process environment and needs no password.
 
 ## Transport and development
 
@@ -228,7 +331,7 @@ cargo check --workspace --all-targets --offline
 
 The executable and opt-in account tests use `CHATANGO_USERNAME`,
 `CHATANGO_PASSWORD`, `BOT_ROOM`, and `BOT_MESSAGE` from `.env`; see
-[the example configuration](.env.example). The executable reads `.env` from its
+[the example configuration](https://github.com/yasridho/RusTango/blob/main/.env.example). The executable reads `.env` from its
 working directory. Tests prefer `.env` beside this crate's manifest and otherwise
 use the parent workspace's `.env`. No particular checkout name is required.
 

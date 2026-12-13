@@ -2,19 +2,27 @@
 //! WebSocket I/O deliberately lives in `tungstenite_websocket`.
 
 use super::chatango_xml::{
-    group_profile_path, language_pack_path, message_background_path, normalized_handle,
-    parse_language_pack, parse_message_background, parse_room_metadata, parse_user_profile,
+    language_pack_path, parse_language_pack, parse_message_background, parse_room_metadata,
+    parse_user_profile,
+};
+use super::message_style::parse_message_style;
+use super::premium::parse_http_premium;
+use super::resources::{
+    group_profile_path, message_background_path, message_style_path, normalized_handle,
     user_profile_path,
 };
 use super::{
-    ClientError, LanguagePack, MessageBackground, RoomMetadata, UserProfile, WidgetLanguage,
+    ClientError, LanguagePack, MessageBackground, MessageStyle, PremiumInfo, RoomMetadata,
+    UserProfile, WidgetLanguage,
 };
 use reqwest::header::{
     HeaderMap, ACCEPT, CONTENT_TYPE, LAST_MODIFIED, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
 };
 use reqwest::Client;
 use reqwest::Url;
+use std::sync::OnceLock;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const PM_LOGIN_URL: &str = "https://chatango.com/login";
 const CHATANGO_ORIGIN: &str = "https://chatango.com";
@@ -22,10 +30,19 @@ const CHATANGO_LOGIN_REFERER: &str = "https://chatango.com/login";
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PUBLIC_RESPONSE_BYTES: usize = 1024 * 1024;
+const PUBLIC_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+static PUBLIC_REQUESTS: Semaphore = Semaphore::const_new(16);
+
 const PM_HTTP_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const PM_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct RustlsHttp;
+
+struct PublicResponse {
+    body: Vec<u8>,
+    last_modified: Option<String>,
+}
 
 struct XmlResponse {
     body: String,
@@ -80,37 +97,147 @@ impl RustlsHttp {
         Ok(language_pack)
     }
 
+    pub(super) async fn premium_status(account: &str) -> Result<PremiumInfo, ClientError> {
+        let account = normalized_handle(account)?;
+        let mut url = public_url("chatango.com", "/isprem")?;
+        // Public GET and the widget's multipart POST return the same status format.
+        url.query_pairs_mut().append_pair("sid", &account);
+        let response = public_get(url, "text/plain,*/*;q=0.8").await?;
+        parse_http_premium(&response_text(response.body)?)
+    }
+
+    pub(super) async fn message_style(account: &str) -> Result<Option<MessageStyle>, ClientError> {
+        let account = normalized_handle(account)?;
+        let url = public_url("ust.chatango.com", &message_style_path(&account))?;
+        decode_message_style(public_get(url, "application/json,*/*;q=0.8").await)
+    }
+
     async fn public_xml(path: &str) -> Result<XmlResponse, ClientError> {
         Self::xml_from("ust.chatango.com", path).await
     }
 
     async fn xml_from(host: &str, path: &str) -> Result<XmlResponse, ClientError> {
-        let mut url = Url::parse("https://chatango.com/").map_err(|_| ClientError::Protocol)?;
-        url.set_host(Some(host))
-            .map_err(|_| ClientError::Protocol)?;
-        url.set_path(path);
-        let client = Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .https_only(true)
-            .use_rustls_tls()
-            .build()
-            .map_err(public_xml_error)?;
-        let response = client
-            .get(url)
-            .header(ACCEPT, "application/xml,text/xml;q=0.9,*/*;q=0.8")
-            .header(USER_AGENT, BROWSER_USER_AGENT)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(public_xml_error)?;
-        let last_modified = last_modified(response.headers());
-        let body = response.text().await.map_err(public_xml_error)?;
+        let response = public_get(
+            public_url(host, path)?,
+            "application/xml,text/xml;q=0.9,*/*;q=0.8",
+        )
+        .await?;
         Ok(XmlResponse {
-            body,
-            last_modified,
+            body: response_text(response.body)?,
+            last_modified: response.last_modified,
         })
     }
 }
+
+fn public_url(host: &str, path: &str) -> Result<Url, ClientError> {
+    let mut url = Url::parse("https://chatango.com/").map_err(|_| ClientError::Protocol)?;
+    url.set_host(Some(host))
+        .map_err(|_| ClientError::Protocol)?;
+    url.set_path(path);
+    Ok(url)
+}
+
+fn public_client() -> Result<&'static Client, ClientError> {
+    static CLIENT: OnceLock<Result<Client, ClientError>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .connect_timeout(PUBLIC_HTTP_CONNECT_TIMEOUT)
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::limited(3))
+                .use_rustls_tls()
+                .build()
+                .map_err(public_http_error)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn public_get(url: Url, accept: &'static str) -> Result<PublicResponse, ClientError> {
+    let client = public_client()?;
+    let request = client
+        .get(url)
+        .header(ACCEPT, accept)
+        .header(USER_AGENT, BROWSER_USER_AGENT)
+        .build()
+        .map_err(public_http_error)?;
+    public_response(client, request, &PUBLIC_REQUESTS).await
+}
+
+async fn public_response(
+    client: &Client,
+    request: reqwest::Request,
+    permits: &Semaphore,
+) -> Result<PublicResponse, ClientError> {
+    // The deadline includes waiting for capacity and consuming the whole body.
+    // Cancelling the future drops the request and releases its permit.
+    tokio::time::timeout(HTTP_TIMEOUT, async {
+        let _permit = permits.acquire().await.map_err(|_| ClientError::Closed)?;
+        let response = client
+            .execute(request)
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(public_http_error)?;
+        read_public_response(response).await
+    })
+    .await
+    .map_err(|_| ClientError::Timeout)?
+}
+
+async fn read_public_response(
+    mut response: reqwest::Response,
+) -> Result<PublicResponse, ClientError> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_PUBLIC_RESPONSE_BYTES as u64)
+    {
+        return Err(ClientError::ResponseTooLarge {
+            limit: MAX_PUBLIC_RESPONSE_BYTES,
+        });
+    }
+    let last_modified = last_modified(response.headers());
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(public_http_error)? {
+        if chunk.len() > MAX_PUBLIC_RESPONSE_BYTES - body.len() {
+            return Err(ClientError::ResponseTooLarge {
+                limit: MAX_PUBLIC_RESPONSE_BYTES,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(PublicResponse {
+        body,
+        last_modified,
+    })
+}
+
+fn response_text(body: Vec<u8>) -> Result<String, ClientError> {
+    String::from_utf8(body).map_err(|_| ClientError::Protocol)
+}
+
+fn message_style_response(body: &[u8]) -> Result<Option<MessageStyle>, ClientError> {
+    // Missing content can be served as a JPEG with HTTP 200. An HTML error or
+    // malformed JSON remains an error, rather than silently selecting defaults.
+    if body.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Ok(None);
+    }
+    parse_message_style(body).map(Some)
+}
+
+fn decode_message_style(
+    response: Result<PublicResponse, ClientError>,
+) -> Result<Option<MessageStyle>, ClientError> {
+    match response {
+        Ok(response) => message_style_response(&response.body),
+        Err(ClientError::Transport { code: 404, .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+#[path = "public_http_tests.rs"]
+mod public_http_tests;
 
 async fn pm_token_with<F: std::future::Future<Output = Result<Vec<String>, ClientError>>>(
     username: &str,
@@ -177,17 +304,17 @@ fn last_modified(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn public_xml_error(error: reqwest::Error) -> ClientError {
+fn public_http_error(error: reqwest::Error) -> ClientError {
     let stage = if error.is_timeout() {
-        "public XML timeout"
+        "public HTTP timeout"
     } else if error.is_connect() {
-        "public XML connect/TLS"
+        "public HTTP connect/TLS"
     } else if error.is_status() {
-        "public XML response"
+        "public HTTP response"
     } else if error.is_builder() {
-        "public XML setup"
+        "public HTTP setup"
     } else {
-        "public XML request"
+        "public HTTP request"
     };
     let code = error
         .status()

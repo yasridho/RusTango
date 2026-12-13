@@ -1,60 +1,111 @@
 //! First-party XML paths and payloads used by the Chatango widget.
+#![deny(missing_docs)]
 
+use super::resources::message_background_image_url;
 use super::{ClientError, RoomMetadata};
 use std::collections::BTreeMap;
 
 /// Public, user-supplied profile data. It can contain personal information;
 /// callers should avoid logging or persisting it unless that is explicitly needed.
+///
+/// Returned by [`crate::client::user_profile`]. Optional fields describe what the
+/// profile resource supplied; they do not establish account ownership, online
+/// presence or completeness of the legacy full profile. Text remains untrusted
+/// input when rendered in another format.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserProfile {
+    /// The normalized account requested by the caller.
     pub account: String,
     /// Exact HTTP-date supplied by the resource's `Last-Modified` header.
     pub last_modified: Option<String>,
+    /// The mini-profile body after XML entity and percent decoding.
+    /// Any markup in this text is not sanitized for use in application HTML.
     pub about: String,
+    /// Profile-supplied birth-date text, without a calendar-format assumption.
     pub birth_date: Option<String>,
+    /// Profile-supplied location fields, if the XML contains a location element.
     pub location: Option<ProfileLocation>,
+    /// Profile-supplied sex field, retained as text.
     pub sex: Option<String>,
+    /// Positive profile `<d>` expiration value in Unix seconds, when present.
+    /// Use [`crate::client::premium_status`] for a direct premium category;
+    /// this field alone cannot distinguish payer from gift-recipient status.
     pub premium_expires_at: Option<u64>,
 }
 
+/// Location text and optional attributes from a public mini-profile.
+/// Coordinates and country codes are preserved as supplied, not geocoded or validated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileLocation {
+    /// Display location from the profile's `l` element.
     pub name: String,
+    /// Raw latitude attribute (`lat`), if supplied.
     pub latitude: Option<String>,
+    /// Raw longitude attribute (`lon`), if supplied.
     pub longitude: Option<String>,
+    /// Raw country-code attribute (`c`), if supplied.
     pub country_code: Option<String>,
 }
 
+/// Public message-background settings returned by [`crate::client::message_background`].
+///
+/// These describe the stored settings. They do not activate a session background
+/// or prove the account's current entitlement. Use [`Self::uses_image`] and
+/// [`Self::image_url`] for the enabled image; use
+/// [`crate::client::profile_resources`] to construct its location regardless of
+/// whether it is enabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageBackground {
+    /// The normalized account requested by the caller.
     pub account: String,
     /// Exact HTTP-date supplied by the resource's `Last-Modified` header.
     pub last_modified: Option<String>,
+    /// Raw widget alignment code (`align`), for example `"tl"` or `"br"`.
     pub alignment: String,
+    /// Background opacity (`bgalp`); the widget expresses it as a percentage.
+    /// The value is retained as received and is not clamped to 100.
     pub background_alpha: u8,
+    /// Six hexadecimal background-color digits (`bgc`), without a `#` prefix.
     pub background_color: String,
-    pub has_recording: bool,
+    /// Positive raw `hasrec` revision/time value; missing or zero becomes `None`.
+    /// Its persisted units are not established, so do not convert it to Unix
+    /// seconds, milliseconds or a recording-enabled boolean without more evidence.
+    pub recording_revision: Option<u64>,
+    /// Image opacity (`ialp`), retained without clamping its percentage value.
     pub image_alpha: u8,
+    /// Whether the settings' `isvid` flag is `1`.
     pub is_video: bool,
+    /// Whether the settings' `tile` flag is `1`.
     pub tiled: bool,
+    /// Whether the settings enable an image (`useimg=1`).
     pub uses_image: bool,
     /// Adjacent image URL constructed by the widget when `uses_image` is true.
     pub image_url: Option<String>,
 }
 
+/// Widget language codes supported by [`crate::client::language_pack`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WidgetLanguage {
+    /// German (`de`).
     German,
+    /// Spanish (`es`).
     Spanish,
+    /// French (`fr`).
     French,
+    /// Polish (`pl`).
     Polish,
+    /// Portuguese (`pt`).
     Portuguese,
+    /// Italian (`it`).
     Italian,
+    /// Turkish (`tr`).
     Turkish,
+    /// Russian (`ru`).
     Russian,
 }
 
 impl WidgetLanguage {
+    /// Returns the code used in Chatango's localized resource filename.
     pub fn code(self) -> &'static str {
         match self {
             Self::German => "de",
@@ -69,37 +120,17 @@ impl WidgetLanguage {
     }
 }
 
+/// A localized widget string pack returned by [`crate::client::language_pack`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LanguagePack {
+    /// Requested and validated pack name.
     pub name: String,
+    /// Language selected for this pack.
     pub language: WidgetLanguage,
     /// Exact HTTP-date supplied by the resource's `Last-Modified` header.
     pub last_modified: Option<String>,
+    /// String identifiers mapped to their XML-decoded localized text.
     pub strings: BTreeMap<String, String>,
-}
-
-pub(super) fn normalized_handle(value: &str) -> Result<String, ClientError> {
-    let normalized = value.trim().to_lowercase();
-    if normalized.is_empty()
-        || !normalized
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(ClientError::Protocol);
-    }
-    Ok(normalized)
-}
-
-pub(super) fn group_profile_path(room: &str) -> String {
-    format!("/groupinfo{}/gprofile.xml", sharded_handle_path(room))
-}
-
-pub(super) fn user_profile_path(account: &str) -> String {
-    format!("/profileimg{}/mod1.xml", sharded_handle_path(account))
-}
-
-pub(super) fn message_background_path(account: &str) -> String {
-    format!("/profileimg{}/msgbg.xml", sharded_handle_path(account))
 }
 
 pub(super) fn language_pack_path(
@@ -114,16 +145,6 @@ pub(super) fn language_pack_path(
         return Err(ClientError::Protocol);
     }
     Ok(format!("/lang-xml/{pack}_{}.xml", language.code()))
-}
-
-fn sharded_handle_path(handle: &str) -> String {
-    let first = handle.as_bytes()[0];
-    let second = handle.as_bytes().get(1).copied().unwrap_or(first);
-    if matches!(first, b'-' | b'_') || matches!(second, b'-' | b'_') {
-        format!("/sp/sp{handle}")
-    } else {
-        format!("/{}/{}/{handle}", char::from(first), char::from(second))
-    }
 }
 
 pub(super) fn parse_room_metadata(room: &str, xml: &str) -> Result<RoomMetadata, ClientError> {
@@ -216,17 +237,15 @@ pub(super) fn parse_message_background(
         alignment,
         background_alpha,
         background_color,
-        has_recording: boolean_attribute(tag, "hasrec"),
+        recording_revision: attribute(tag, "hasrec")
+            .map(|value| value.parse::<u64>().map_err(|_| ClientError::Protocol))
+            .transpose()?
+            .filter(|&value| value > 0),
         image_alpha,
         is_video: boolean_attribute(tag, "isvid"),
         tiled: boolean_attribute(tag, "tile"),
         uses_image,
-        image_url: uses_image.then(|| {
-            format!(
-                "https://ust.chatango.com/profileimg{}/msgbg.jpg",
-                sharded_handle_path(account)
-            )
-        }),
+        image_url: uses_image.then(|| message_background_image_url(account)),
     })
 }
 
@@ -365,19 +384,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn widget_paths_share_the_first_party_handle_sharding() {
-        assert_eq!(
-            group_profile_path("example"),
-            "/groupinfo/e/x/example/gprofile.xml"
-        );
-        assert_eq!(
-            user_profile_path("a-room"),
-            "/profileimg/sp/spa-room/mod1.xml"
-        );
-        assert_eq!(message_background_path("x"), "/profileimg/x/x/x/msgbg.xml");
-    }
-
-    #[test]
     fn group_profile_decodes_the_widget_xml_fields() {
         let xml = "<gp><title>Highland%20Paradise</title><desc>Room+without%20rules%2C%20welcome%21</desc></gp>";
         assert_eq!(
@@ -478,7 +484,7 @@ mod tests {
                 alignment: "tr".into(),
                 background_alpha: 58,
                 background_color: "000000".into(),
-                has_recording: false,
+                recording_revision: None,
                 image_alpha: 100,
                 is_video: false,
                 tiled: true,
@@ -496,6 +502,22 @@ mod tests {
 
         assert!(!background.uses_image);
         assert_eq!(background.image_url, None);
+    }
+
+    #[test]
+    fn background_revision_preserves_the_value_instead_of_testing_a_boolean() {
+        for value in [1, 1_797_121_168_540, u64::MAX] {
+            let xml = format!(
+                "<bgi align=\"tl\" bgalp=\"100\" bgc=\"ffffff\" ialp=\"100\" hasrec=\"{value}\"/>"
+            );
+            let background = parse_message_background("bot", &xml).unwrap();
+            assert_eq!(background.recording_revision, Some(value));
+        }
+        let invalid = "<bgi align=\"tl\" bgalp=\"100\" bgc=\"ffffff\" ialp=\"100\" hasrec=\"-1\"/>";
+        assert_eq!(
+            parse_message_background("bot", invalid),
+            Err(ClientError::Protocol)
+        );
     }
 
     #[test]
