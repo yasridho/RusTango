@@ -1395,6 +1395,67 @@ struct PendingPmRequest {
     response: oneshot::Sender<Result<PmReply, ClientError>>,
 }
 
+/// The PM contact list is initialized once and maintained by server events.
+#[derive(Default)]
+struct PmContactList {
+    contacts: Option<Vec<PmContact>>,
+}
+
+impl PmContactList {
+    fn snapshot(&self) -> Option<Vec<PmContact>> {
+        self.contacts.clone()
+    }
+
+    fn observe(&mut self, event: &PmEvent) {
+        if let PmEvent::ContactList(contacts) = event {
+            self.contacts = Some(contacts.clone());
+            return;
+        }
+        let Some(contacts) = self.contacts.as_mut() else {
+            return;
+        };
+        match event {
+            PmEvent::ContactAdded(contact) => {
+                if let Some(existing) = contacts
+                    .iter_mut()
+                    .find(|value| value.account.eq_ignore_ascii_case(&contact.account))
+                {
+                    *existing = contact.clone();
+                } else {
+                    contacts.push(contact.clone());
+                }
+            }
+            PmEvent::ContactRemoved { account } => {
+                contacts.retain(|contact| !contact.account.eq_ignore_ascii_case(account))
+            }
+            PmEvent::ContactStatus(update) => {
+                if let Some(contact) = contacts
+                    .iter_mut()
+                    .find(|value| value.account.eq_ignore_ascii_case(&update.account))
+                {
+                    if contact.state != update.state {
+                        contact.idle_minutes = None;
+                    }
+                    contact.state = update.state;
+                    if update.last_active_at.is_some_and(|timestamp| timestamp > 0) {
+                        contact.last_active_at = update.last_active_at;
+                    }
+                }
+            }
+            PmEvent::IdleUpdate { account, active } => {
+                if let Some(contact) = contacts.iter_mut().find(|value| {
+                    value.account.eq_ignore_ascii_case(account)
+                        && value.state == PmContactState::Online
+                }) {
+                    // The event says active/idle, not the number of idle minutes.
+                    contact.idle_minutes = active.then_some(0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 enum PmAction {
     Send(String, String),
     SendMarkup(String, String),
@@ -1545,7 +1606,15 @@ impl PmHandle {
             _ => Err(ClientError::Protocol),
         }
     }
-    /// Awaits the current PM friend-list snapshot without adding or removing contacts.
+    /// Reads the PM friend list without adding or removing contacts.
+    ///
+    /// The first call on a connection requests Chatango's `wl` snapshot. Later
+    /// calls use the state maintained by contact addition, removal, status and
+    /// idle events, since Chatango may ignore repeated `wl` commands. Concurrent
+    /// first reads share one snapshot request. Reconnection discards that state
+    /// and the next read requests a new snapshot. Cached reads do not emit
+    /// synthetic [`PmEvent::ContactList`] events. Idle minutes reflect the last
+    /// server report; use [`Self::get_presence`] for a fresh account query.
     pub async fn list_contacts(&self) -> Result<Vec<PmContact>, ClientError> {
         match self.request(PmRequest::Contacts).await? {
             PmReply::Contacts(value) => Ok(value),
@@ -1625,6 +1694,7 @@ async fn run_pm(
 ) {
     let mut queue: VecDeque<PendingPmRequest> = VecDeque::new();
     let mut active: HashMap<PmRequest, PendingPmRequest> = HashMap::new();
+    let mut contact_list = PmContactList::default();
     let mut keepalive_at = Instant::now() + options.keepalive_interval;
     let mut terminal = None;
     let mut connection_error: Option<ClientError> = None;
@@ -1633,6 +1703,7 @@ async fn run_pm(
             break;
         }
         if let Some(error) = connection_error.take() {
+            contact_list = PmContactList::default();
             for (_, pending) in active.drain() {
                 let _ = pending.response.send(Err(error.clone()));
             }
@@ -1711,7 +1782,15 @@ async fn run_pm(
         while let Some(pending) = queue.pop_front() {
             if pending.deadline <= now {
                 let _ = pending.response.send(Err(ClientError::Timeout));
-            } else if active.contains_key(&pending.request) {
+                continue;
+            }
+            if pending.request == PmRequest::Contacts {
+                if let Some(contacts) = contact_list.snapshot() {
+                    let _ = pending.response.send(Ok(PmReply::Contacts(contacts)));
+                    continue;
+                }
+            }
+            if active.contains_key(&pending.request) {
                 waiting.push_back(pending);
             } else {
                 let result = timeout_at(pending.deadline, pending.request.write(&mut inbox))
@@ -1811,6 +1890,7 @@ async fn run_pm(
             }
             Input::Event(Ok(None)) => {}
             Input::Event(Ok(Some(event))) => {
+                contact_list.observe(&event);
                 let reply = PmRequest::reply(&event)
                     .and_then(|(key, value)| active.remove(&key).map(|pending| (pending, value)));
                 if let Err(error) = publish(&events, event) {

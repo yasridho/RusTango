@@ -581,6 +581,80 @@ async fn contact_requests_preserve_absolute_timestamps_and_their_original_events
     inbox.close().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeated_contact_reads_follow_updates_without_requesting_another_snapshot() {
+    let (mut inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    let first = tokio::spawn(async move { handle.list_contacts().await });
+    assert_eq!(peer.write().await, "wl\r\n");
+    peer.emit("wl:alice:1700000000:off:0");
+    assert_eq!(first.await.unwrap().unwrap()[0].account, "alice");
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::ContactList(_))
+    ));
+    let current = timeout(Duration::from_secs(1), inbox.handle().list_contacts())
+        .await
+        .expect("Chatango may ignore repeated wl requests; reuse the synchronized contact state")
+        .unwrap();
+    assert_eq!(current[0].last_active_at, Some(1_700_000_000));
+    assert!(
+        peer.writes.try_recv().is_err(),
+        "a repeated read must not write wl again"
+    );
+    peer.emit("wlonline:alice:1700000001");
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::ContactStatus(_))
+    ));
+    assert_eq!(
+        inbox.handle().list_contacts().await.unwrap()[0].state,
+        PmContactState::Online
+    );
+    peer.emit("idleupdate:alice:1");
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::IdleUpdate { .. })
+    ));
+    assert_eq!(
+        inbox.handle().list_contacts().await.unwrap()[0].idle_minutes,
+        Some(0)
+    );
+    peer.emit("idleupdate:alice:0");
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::IdleUpdate { .. })
+    ));
+    assert_eq!(
+        inbox.handle().list_contacts().await.unwrap()[0].idle_minutes,
+        None
+    );
+    peer.emit("wloffline:alice:1700000003");
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::ContactStatus(_))
+    ));
+    let contacts = inbox.handle().list_contacts().await.unwrap();
+    assert_eq!(contacts[0].state, PmContactState::Offline);
+    assert_eq!(contacts[0].last_active_at, Some(1_700_000_003));
+    peer.emit("wladd:bob:off:1700000002");
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::ContactAdded(_))
+    ));
+    assert_eq!(inbox.handle().list_contacts().await.unwrap().len(), 2);
+    peer.emit("wldelete:alice:deleted:0");
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::ContactRemoved { .. })
+    ));
+    let contacts = inbox.handle().list_contacts().await.unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].account, "bob");
+    assert!(peer.writes.try_recv().is_err());
+    inbox.close().await;
+}
+
 #[tokio::test]
 async fn contact_missing_last_online_does_not_break_later_pm_requests() {
     let (mut inbox, mut peer) = pm(options()).await;
@@ -624,6 +698,66 @@ impl PmConnector for ReplacingPmConnection {
             .ok_or(ClientError::LoginDenied)?;
         protocol::PmInbox::open_over(connection, "test-token", "").await
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_contact_reads_share_one_initial_server_snapshot() {
+    let (inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    let first = tokio::spawn(async move { handle.list_contacts().await });
+    assert_eq!(peer.write().await, "wl\r\n");
+    let handle = inbox.handle();
+    let second = tokio::spawn(async move { handle.list_contacts().await });
+    settle().await;
+    assert!(peer.writes.try_recv().is_err());
+    peer.emit("wl");
+    assert!(first.await.unwrap().unwrap().is_empty());
+    assert!(timeout(Duration::from_secs(1), second)
+        .await
+        .expect("initial readers share the same snapshot")
+        .unwrap()
+        .unwrap()
+        .is_empty());
+    assert!(peer.writes.try_recv().is_err());
+    inbox.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_reconnection_discards_the_previous_contact_snapshot() {
+    let (connection, mut first_peer) = Peer::pair();
+    first_peer.emit("OK");
+    let (replacement, mut next_peer) = Peer::pair();
+    next_peer.emit("OK");
+    let initial = protocol::PmInbox::open_over(connection, "test-token", "")
+        .await
+        .unwrap();
+    let factory = Arc::new(ReplacingPmConnection {
+        connections: Mutex::new([replacement].into()),
+    });
+    let mut inbox = start_pm(initial, Some(factory), SessionOptions::default());
+    first_peer.expect_prefix("tlogin:").await;
+    let handle = inbox.handle();
+    let first = tokio::spawn(async move { handle.list_contacts().await });
+    assert_eq!(first_peer.write().await, "wl\r\n");
+    first_peer.emit("wl:alice:1700000000:off:0");
+    first.await.unwrap().unwrap();
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::ContactList(_))
+    ));
+    first_peer.disconnect();
+    settle().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    next_peer.expect_prefix("tlogin:").await;
+    assert!(matches!(inbox.read_event().await, Ok(PmEvent::Reconnected)));
+    let handle = inbox.handle();
+    let current = tokio::spawn(async move { handle.list_contacts().await });
+    assert_eq!(next_peer.write().await, "wl\r\n");
+    next_peer.emit("wl:bob:None:off:0");
+    let current = current.await.unwrap().unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].account, "bob");
+    inbox.close().await;
 }
 
 #[tokio::test(start_paused = true)]

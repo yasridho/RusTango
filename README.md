@@ -153,11 +153,19 @@ PM delivery receipt. The library does not invent a receipt or wait through an
 artificial refusal window. Server notices remain `PmEvent::SendWarning` events;
 they are not treated as a receipt for a particular PM.
 
-`get_presence`, `lookup_account`, `list_contacts`, `add_contact`, and
+`get_presence`, `lookup_account`, `add_contact`, and
 `remove_contact` wait for their matching replies without taking over the event
 reader. Original replies remain available as events. Requests for different
 accounts can overlap; requests with the same account and reply family are
 serialized because Chatango supplies no unique request identifier.
+
+`list_contacts` requests the initial friend list once per connection, then reads
+the state maintained by contact additions, removals, status changes and idle
+events. Chatango can ignore repeated `wl` requests; reading this synchronized
+state avoids waiting for a second reply. Concurrent initial reads share one
+request. Reconnection discards the old state and the next read requests a fresh
+snapshot. Cached reads do not invent incoming events. Idle minutes retain the
+last server report; `get_presence` makes a fresh query for an account.
 
 Presence queries do not add or remove friends. Presence minutes and a friend's
 absolute last-active timestamp retain their separate meanings.

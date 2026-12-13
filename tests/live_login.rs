@@ -46,6 +46,32 @@ async fn configured_account_can_open_pm_inbox() {
     contacts.expect("PM contact list must accept unavailable last-online timestamps");
 }
 
+#[tokio::test]
+#[ignore = "requires Chatango network access and the configured test account"]
+async fn configured_account_can_read_pm_contacts_twice() {
+    let config = test_config();
+    let options = chatango::client::SessionOptions {
+        reconnect: None,
+        ..Default::default()
+    };
+    let inbox = PmInbox::login_with_options(
+        required(&config, "CHATANGO_USERNAME"),
+        required(&config, "CHATANGO_PASSWORD"),
+        options,
+    )
+    .await
+    .expect("PM login");
+    let first = inbox.handle().list_contacts().await;
+    let second = inbox.handle().list_contacts().await;
+    inbox.close().await;
+    assert!(first.is_ok(), "first contact-list request failed");
+    assert!(
+        second.is_ok(),
+        "second contact-list request failed: {:?}",
+        second.err()
+    );
+}
+
 fn test_config() -> HashMap<String, String> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let local = root.join(".env");
