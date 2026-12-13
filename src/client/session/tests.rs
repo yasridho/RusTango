@@ -581,6 +581,35 @@ async fn contact_requests_preserve_absolute_timestamps_and_their_original_events
     inbox.close().await;
 }
 
+#[tokio::test]
+async fn contact_missing_last_online_does_not_break_later_pm_requests() {
+    let (mut inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    let snapshot = tokio::spawn(async move { handle.list_contacts().await });
+    assert_eq!(peer.write().await, "wl\r\n");
+    peer.emit("wl:alice:None:off:0:bob:1700000000:off:0");
+    let contacts = snapshot
+        .await
+        .unwrap()
+        .expect("None means an unknown timestamp");
+    assert_eq!(contacts.len(), 2);
+    assert_eq!(contacts[0].last_active_at, None);
+    assert_eq!(contacts[1].last_active_at, Some(1_700_000_000));
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::ContactList(_))
+    ));
+    let handle = inbox.handle();
+    let lookup = tokio::spawn(async move { handle.lookup_account("carol").await });
+    assert_eq!(peer.write().await, "connect:carol\r\n");
+    peer.emit("connect:carol:0:online");
+    assert!(
+        matches!(lookup.await.unwrap(), Ok(AccountLookup::Registered(value)) if value.state == PresenceState::Online)
+    );
+    assert!(!peer.closed.load(Ordering::SeqCst));
+    inbox.close().await;
+}
+
 struct ReplacingPmConnection {
     connections: Mutex<VecDeque<ScriptedConnection>>,
 }

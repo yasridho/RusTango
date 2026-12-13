@@ -41,7 +41,9 @@ async fn configured_account_can_open_pm_inbox() {
     )
     .await
     .expect("PM must authenticate without a room connection");
+    let contacts = inbox.handle().list_contacts().await;
     inbox.close().await;
+    contacts.expect("PM contact list must accept unavailable last-online timestamps");
 }
 
 fn test_config() -> HashMap<String, String> {

@@ -238,6 +238,7 @@ pub struct PmContact {
     pub idle_minutes: Option<u32>,
     /// Unix seconds supplied for `off` and `app`. Incremental status events
     /// may also supply the online account's absolute last-activity time.
+    /// Chatango's literal `None` marker means the timestamp is unavailable.
     pub last_active_at: Option<u64>,
 }
 
@@ -1090,7 +1091,7 @@ fn parse_contact_event(frame: &str) -> Result<Option<PmEvent>, ClientError> {
 
 fn parse_contact_status(account: &str, state: &str, value: &str) -> Result<PmContact, ClientError> {
     let account = crate::canonical_name(account).ok_or(ClientError::Protocol)?;
-    let last_active_at = value.parse::<u64>().map_err(|_| ClientError::Protocol)?;
+    let last_active_at = parse_contact_last_active_at(value)?;
     let state = match state {
         "online" | "on" => PmContactState::Online,
         "app" => PmContactState::App,
@@ -1101,7 +1102,7 @@ fn parse_contact_status(account: &str, state: &str, value: &str) -> Result<PmCon
         account,
         state,
         idle_minutes: None,
-        last_active_at: Some(last_active_at),
+        last_active_at,
     })
 }
 
@@ -1118,15 +1119,22 @@ fn parse_contact_list_entry(fields: &[&str]) -> Result<PmContact, ClientError> {
 
 fn parse_contact(account: &str, state: &str, value: &str) -> Result<PmContact, ClientError> {
     let account = crate::canonical_name(account).ok_or(ClientError::Protocol)?;
-    let value = value.parse::<u64>().map_err(|_| ClientError::Protocol)?;
     let (state, idle_minutes, last_active_at) = match state {
         "on" => (
             PmContactState::Online,
-            Some(u32::try_from(value).map_err(|_| ClientError::Protocol)?),
+            Some(value.parse::<u32>().map_err(|_| ClientError::Protocol)?),
             None,
         ),
-        "app" => (PmContactState::App, None, Some(value)),
-        "off" | "offline" => (PmContactState::Offline, None, Some(value)),
+        "app" => (
+            PmContactState::App,
+            None,
+            parse_contact_last_active_at(value)?,
+        ),
+        "off" | "offline" => (
+            PmContactState::Offline,
+            None,
+            parse_contact_last_active_at(value)?,
+        ),
         _ => return Err(ClientError::Protocol),
     };
     Ok(PmContact {
@@ -1135,6 +1143,14 @@ fn parse_contact(account: &str, state: &str, value: &str) -> Result<PmContact, C
         idle_minutes,
         last_active_at,
     })
+}
+
+fn parse_contact_last_active_at(value: &str) -> Result<Option<u64>, ClientError> {
+    if value == "None" {
+        Ok(None)
+    } else {
+        value.parse().map(Some).map_err(|_| ClientError::Protocol)
+    }
 }
 
 fn parse_account_lookup(frame: &str) -> Result<Option<AccountLookup>, ClientError> {
@@ -3037,6 +3053,30 @@ mod tests {
             parse_contact_event("wldelete:Agunq:deleted:0"),
             Ok(Some(PmEvent::ContactRemoved { account })) if account == "agunq"
         ));
+    }
+
+    #[test]
+    fn contact_timestamps_preserve_the_missing_marker_without_accepting_invalid_numbers() {
+        for frame in [
+            "wladd:alice:off:None",
+            "wladd:alice:app:None",
+            "status:alice:None:off",
+            "wloffline:alice:None",
+            "wlapp:alice:None",
+        ] {
+            let contact = match parse_contact_event(frame).unwrap().unwrap() {
+                PmEvent::ContactAdded(contact) | PmEvent::ContactStatus(contact) => contact,
+                _ => panic!("expected contact"),
+            };
+            assert_eq!(contact.last_active_at, None);
+        }
+        for value in ["", "invalid", "-1", "1.5", "18446744073709551616"] {
+            assert_eq!(
+                parse_contact_last_active_at(value),
+                Err(ClientError::Protocol)
+            );
+        }
+        assert_eq!(parse_contact_last_active_at("0"), Ok(Some(0)));
     }
 
     #[tokio::test]
