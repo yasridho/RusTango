@@ -180,6 +180,19 @@ impl UploadedImageUrls {
     }
 }
 
+/// Returns the historical Flash client recording location for an account.
+///
+/// This URL follows the first-party Flash client's HTTP AV path. It is
+/// returned as a link, not fetched by the library. The historical host
+/// may lack a valid HTTPS certificate; a link does not prove availability.
+pub fn recording_url(account: &str) -> Result<String, ClientError> {
+    let account = normalized_handle(account)?;
+    Ok(format!(
+        "http://m1.chatango.com/av{}/v.flv",
+        sharded_handle_path(&account)
+    ))
+}
+
 pub(super) fn message_background_image_url(account: &str) -> String {
     format!(
         "{USER_CONTENT}/profileimg{}/msgbg.jpg",
@@ -228,6 +241,19 @@ fn sharded_handle_path(handle: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_paths_follow_the_flash_client_sharding() {
+        assert_eq!(
+            recording_url(" Alec ").unwrap(),
+            "http://m1.chatango.com/av/a/l/alec/v.flv"
+        );
+        assert_eq!(
+            recording_url("_atlas").unwrap(),
+            "http://m1.chatango.com/av/sp/sp_atlas/v.flv"
+        );
+        assert!(recording_url("a/b").is_err());
+    }
 
     #[test]
     fn widget_paths_share_the_first_party_handle_sharding() {

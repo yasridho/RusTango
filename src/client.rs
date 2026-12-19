@@ -122,14 +122,15 @@ mod session;
 
 #[doc(inline)]
 pub use protocol::{
-    language_pack, message_background, message_style, premium_status, profile_resources,
-    uploaded_image_urls, user_profile, AccountLookup, AnnouncementSettings, BanRecord, ClientError,
-    DeliveryRejection, LanguagePack, MessageBackground, MessageStyle, ModerationTarget,
-    ModeratorOperation, ModeratorPermission, ModeratorPermissions, ParticipantChangeKind,
-    PmContact, PmContactState, PmEvent, PremiumInfo, PremiumStatus, Presence, PresenceState,
-    ProfileLocation, ProfileResources, RoomAccessMode, RoomAnnouncement, RoomConnection, RoomEvent,
-    RoomMetadata, RoomModerator, RoomObservation, RoomParticipant, RoomRole, RoomSettings,
-    UploadedImageUrls, UserProfile, WidgetLanguage,
+    language_pack, message_background, message_style, premium_expiration, premium_status,
+    profile_resources, recording_url, uploaded_image_urls, user_profile, AccountLookup,
+    AnnouncementSettings, BanRecord, ClientError, DeliveryRejection, LanguagePack,
+    MessageBackground, MessageStyle, ModerationTarget, ModeratorActionRecord, ModeratorOperation,
+    ModeratorPermission, ModeratorPermissions, ParticipantChangeKind, PmContact, PmContactState,
+    PmEvent, PremiumInfo, PremiumStatus, Presence, PresenceState, ProfileLocation,
+    ProfileResources, RoomAccessMode, RoomAnnouncement, RoomConnection, RoomEvent, RoomMetadata,
+    RoomModerator, RoomObservation, RoomParticipant, RoomRole, RoomSettings, UploadedImageUrls,
+    UserProfile, WidgetLanguage,
 };
 #[doc(inline)]
 pub use session::{

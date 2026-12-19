@@ -96,7 +96,8 @@ impl ModeratorPermissions {
     const WRITE_BACK_BITS: u32 =
         Self::OWNER_WRITABLE_BITS | Self::MOD_ICON_VISIBLE | Self::STAFF_ICON_VISIBLE;
 
-    /// Permissions Chatango requires whenever `EditModerators` is enabled.
+    /// Permissions selected by the first-party UI when granting `EditModerators`.
+    /// Existing server masks can omit some of these permissions.
     ///
     /// The first-party moderator editor grants this complete bundle when the
     /// owner enables “Add and remove mods” and removes `EditModerators` when
@@ -168,8 +169,9 @@ impl ModeratorPermissions {
     /// permissions, including `UnbanAll`, just as Chatango's editor does.
     pub fn set(&mut self, permission: ModeratorPermission, enabled: bool) {
         if enabled {
+            let newly_enabled = !self.contains(permission);
             self.0 |= permission.bit();
-            if permission == ModeratorPermission::EditModerators {
+            if permission == ModeratorPermission::EditModerators && newly_enabled {
                 self.0 |= Self::EDIT_MODERATOR_DEPENDENCIES.0;
             }
         } else {
@@ -206,6 +208,15 @@ impl ModeratorPermissions {
         } else {
             Self::empty()
         }
+    }
+
+    /// Missing UI-bundle permissions introduced by an update. Existing
+    /// server-supplied omissions are preserved rather than silently granted.
+    pub const fn newly_missing_edit_moderator_dependencies(self, previous: Self) -> Self {
+        Self(
+            self.missing_edit_moderator_dependencies().0
+                & !previous.missing_edit_moderator_dependencies().0,
+        )
     }
 
     pub const fn has_valid_edit_moderator_dependencies(self) -> bool {

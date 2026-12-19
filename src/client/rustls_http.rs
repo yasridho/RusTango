@@ -2,8 +2,8 @@
 //! WebSocket I/O deliberately lives in `tungstenite_websocket`.
 
 use super::chatango_xml::{
-    language_pack_path, parse_language_pack, parse_message_background, parse_room_metadata,
-    parse_user_profile,
+    language_pack_path, parse_language_pack, parse_message_background, parse_profile_expiration,
+    parse_room_metadata, parse_user_profile,
 };
 use super::message_style::parse_message_style;
 use super::premium::parse_http_premium;
@@ -74,6 +74,12 @@ impl RustlsHttp {
         let mut profile = parse_user_profile(&normalized, &response.body)?;
         profile.last_modified = response.last_modified;
         Ok(profile)
+    }
+
+    pub(super) async fn profile_expiration(account: &str) -> Result<Option<u64>, ClientError> {
+        let normalized = normalized_handle(account)?;
+        let response = Self::public_xml(&user_profile_path(&normalized)).await?;
+        parse_profile_expiration(&response.body)
     }
 
     pub(super) async fn message_background(

@@ -44,6 +44,8 @@ pub struct SessionOptions {
     /// Retry policy for initial connection and later reconnection; `None` disables it.
     /// Caller-supplied transports disable it regardless of this value.
     pub reconnect: Option<ReconnectOptions>,
+    /// Optional account presentation applied to outgoing text and room markup.
+    pub message_style: Option<MessageStyle>,
 }
 
 /// Exponential reconnect delays, capped at [`Self::maximum_delay`].
@@ -62,6 +64,7 @@ pub struct ReconnectOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            message_style: None,
             event_capacity: 512,
             command_capacity: 128,
             operation_timeout: Duration::from_secs(10),
@@ -221,6 +224,7 @@ struct Lifecycle {
     stop: watch::Sender<bool>,
     status: watch::Receiver<ConnectionStatus>,
     operation_timeout: Duration,
+    message_style: Option<MessageStyle>,
 }
 
 impl Lifecycle {
@@ -539,7 +543,7 @@ impl RoomHandle {
     /// provisional/permanent ID pair. It cannot distinguish an identical message
     /// concurrently posted by another connection of the same account.
     ///
-    /// Text is escaped without choosing a style. Keep the paired event reader
+    /// Text is escaped and the optional session presentation is applied. Keep the paired event reader
     /// active while this future waits. [`ClientError::DeliveryUnknown`] means the
     /// message was written but unconfirmed; it is not automatically resent.
     /// Queueing/pacing/confirmation share the session operation deadline.
@@ -549,8 +553,9 @@ impl RoomHandle {
     /// Sends complete caller-supplied Chatango room markup.
     ///
     /// Uses the ordering and confirmation semantics of [`Self::send`]. Protocol
-    /// frame delimiters are encoded, but the library does not choose fonts/colors
-    /// or sanitize this markup for use in another application's HTML.
+    /// frame delimiters are encoded. A configured session presentation adds
+    /// the name color and default font when needed, retaining explicit markup.
+    /// It does not sanitize markup for use in another application's HTML.
     pub async fn send_markup(&self, message: &str) -> Result<Delivery, ClientError> {
         self.send_inner(message, true).await
     }
@@ -559,8 +564,12 @@ impl RoomHandle {
         self.lifecycle.check_connected()?;
         let deadline = Instant::now() + self.lifecycle.operation_timeout;
         let (response, receiver) = oneshot::channel();
+        let (text, markup) = match &self.lifecycle.message_style {
+            Some(style) => (style.room_markup(message, markup)?, true),
+            None => (message.to_owned(), markup),
+        };
         let command = RoomCommand::Send(PendingSend {
-            text: message.to_owned(),
+            text,
             markup,
             provisional_id: None,
             deadline,
@@ -669,6 +678,17 @@ impl RoomHandle {
         self.execute(RoomAction::RemoveModerator(account.into()))
             .await
     }
+    /// Writes a moderator-log page request. Consume `RoomEvent::ModeratorActions`.
+    /// Requires SeeModeratorActions or ownership. Count must be 1 through 50.
+    pub async fn request_moderator_actions(
+        &self,
+        previous: bool,
+        offset: u64,
+        count: u32,
+    ) -> Result<(), ClientError> {
+        self.execute(RoomAction::ModeratorActions(previous, offset, count))
+            .await
+    }
     /// Writes a ban-list request; results arrive as [`RoomEvent::BanList`].
     pub async fn request_ban_list(&self) -> Result<(), ClientError> {
         self.execute(RoomAction::BanList).await
@@ -731,6 +751,7 @@ enum RoomAction {
     RemoveModerator(String),
     SetModeratorPermission(String, ModeratorPermission, bool),
     BanList,
+    ModeratorActions(bool, u64, u32),
     BannedWords,
     RateLimit,
     Premium,
@@ -761,6 +782,10 @@ impl RoomAction {
                     .await
             }
             Self::BanList => room.request_ban_list().await,
+            Self::ModeratorActions(previous, offset, count) => {
+                room.request_moderator_actions(previous, offset, count)
+                    .await
+            }
             Self::BannedWords => room.request_banned_words().await,
             Self::RateLimit => room.request_rate_limit().await,
             Self::Premium => room.request_premium().await,
@@ -851,6 +876,7 @@ fn start_room(
         stop,
         status: status_receiver.clone(),
         operation_timeout: options.operation_timeout,
+        message_style: options.message_style.clone(),
     });
     let handle = RoomHandle {
         commands,
@@ -1459,6 +1485,9 @@ impl PmContactList {
 enum PmAction {
     Send(String, String),
     SendMarkup(String, String),
+    BlockList,
+    Block(String),
+    Unblock(String),
     Premium,
     Background(bool),
     Recording(bool),
@@ -1543,6 +1572,9 @@ impl PmHandle {
         account: &str,
         message: &str,
     ) -> Result<PmSubmission, ClientError> {
+        if let Some(style) = &self.lifecycle.message_style {
+            return self.send_markup(account, &style.pm_markup(message)?).await;
+        }
         self.execute(PmAction::Send(account.into(), message.into()))
             .await?;
         Ok(PmSubmission)
@@ -1556,6 +1588,18 @@ impl PmHandle {
         self.execute(PmAction::SendMarkup(account.into(), markup.into()))
             .await?;
         Ok(PmSubmission)
+    }
+    /// Requests this account's own block list. Read `PmEvent::BlockList`.
+    pub async fn request_block_list(&self) -> Result<(), ClientError> {
+        self.execute(PmAction::BlockList).await
+    }
+    /// Blocks a registered PM account. The updated list arrives as a block-list event.
+    pub async fn block_account(&self, account: &str) -> Result<(), ClientError> {
+        self.execute(PmAction::Block(account.into())).await
+    }
+    /// Unblocks a PM account. The server may acknowledge with `PmEvent::Unblocked`.
+    pub async fn unblock_account(&self, account: &str) -> Result<(), ClientError> {
+        self.execute(PmAction::Unblock(account.into())).await
     }
     /// Awaits a correlated presence reply and discards its returned value.
     ///
@@ -1582,6 +1626,8 @@ impl PmHandle {
     /// Awaits the account-addressability result from Chatango's PM `connect` exchange.
     ///
     /// Returns [`AccountLookup`], retaining registered, not-found and invalid outcomes.
+    /// Offline replies with a usable Unix-seconds value provide a reported
+    /// last-active age in [`Presence::last_active_minutes`].
     /// This starts a protocol lookup on the authenticated PM connection; it is not
     /// an HTTP profile scrape or an instruction to send a private message.
     pub async fn lookup_account(&self, account: &str) -> Result<AccountLookup, ClientError> {
@@ -1660,6 +1706,7 @@ fn start_pm(
         stop,
         status: status_receiver.clone(),
         operation_timeout: options.operation_timeout,
+        message_style: options.message_style.clone(),
     });
     let handle = PmHandle {
         commands,
@@ -1873,6 +1920,9 @@ async fn run_pm(
                         PmAction::SendMarkup(account, markup) => {
                             inbox.send_markup(&account, &markup).await
                         }
+                        PmAction::BlockList => inbox.request_block_list().await,
+                        PmAction::Block(account) => inbox.block_account(&account).await,
+                        PmAction::Unblock(account) => inbox.unblock_account(&account).await,
                         PmAction::Premium => inbox.request_premium().await,
                         PmAction::Background(enabled) => inbox.set_background_mode(enabled).await,
                         PmAction::Recording(enabled) => inbox.set_recording_mode(enabled).await,

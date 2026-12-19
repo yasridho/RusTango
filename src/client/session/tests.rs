@@ -129,6 +129,118 @@ async fn settle() {
 }
 
 #[tokio::test]
+async fn pm_block_commands_and_reply_variants_are_typed() {
+    let (mut inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    handle.block_account("Pr").await.unwrap();
+    assert_eq!(peer.write().await, "block:pr:pr:S\r\n");
+    peer.emit("block_list:pr");
+    assert!(
+        matches!(inbox.read_event().await.unwrap(), PmEvent::BlockList(accounts) if accounts == ["pr"])
+    );
+    handle.request_block_list().await.unwrap();
+    assert_eq!(peer.write().await, "getblock\r\n");
+    peer.emit("blocklist:pr:yr");
+    assert!(
+        matches!(inbox.read_event().await.unwrap(), PmEvent::BlockList(accounts) if accounts == ["pr", "yr"])
+    );
+    handle.unblock_account("pr").await.unwrap();
+    assert_eq!(peer.write().await, "unblock:pr\r\n");
+    peer.emit("unblocked:pr");
+    assert!(
+        matches!(inbox.read_event().await.unwrap(), PmEvent::Unblocked { account } if account == "pr")
+    );
+    inbox.close().await;
+}
+
+#[tokio::test]
+async fn session_style_applies_to_room_and_pm_wire_sends() {
+    let style = MessageStyle {
+        name_color: "8e8c8f".into(),
+        text_color: "d4d5d7".into(),
+        font_family: "2".into(),
+        ..MessageStyle::default()
+    };
+    let (room, mut peer) = room(SessionOptions {
+        message_style: Some(style.clone()),
+        ..options()
+    })
+    .await;
+    let handle = room.handle();
+    let send = tokio::spawn(async move { handle.send_markup("<f xd4d5d7=\"2\">hello").await });
+    let frame = peer.expect_prefix("bm:").await;
+    assert!(
+        frame.ends_with(":<n8e8c8f/><f xd4d5d7=\"2\">hello\r\n"),
+        "{frame}"
+    );
+    peer.confirm("hello", "temporary", "permanent");
+    assert!(send.await.unwrap().is_ok());
+    room.close().await;
+    let (inbox, mut peer) = pm(SessionOptions {
+        message_style: Some(style),
+        ..options()
+    })
+    .await;
+    inbox.handle().send_message("alice", "hello").await.unwrap();
+    assert_eq!(
+        peer.write().await,
+        "msg:alice:<n8e8c8f/><m v=\"1\"><g x11sd4d5d7=\"2\">hello</g></m>\r\n"
+    );
+    inbox.close().await;
+}
+
+#[tokio::test]
+async fn delegated_moderator_mask_can_submit_changes_without_ownership() {
+    let (connection, mut peer) = Peer::pair();
+    peer.emit("v:15:15");
+    peer.emit("ok:owner:123:M:bot:1000:192.0.2.1:bot,387066;alice,387066:0");
+    peer.emit("inited");
+    let room =
+        RoomSession::login_over_with_options(connection, "sample", "bot", "password", options())
+            .await
+            .unwrap()
+            .join()
+            .await
+            .unwrap();
+    peer.expect_prefix("v\0").await;
+    peer.expect_prefix("bauth:").await;
+    peer.expect_prefix("getratelimit\r\n").await;
+    assert_eq!(room.state().role, RoomRole::Moderator);
+    let handle = room.handle();
+    handle
+        .create_moderator("pr", ModeratorPermissions::MODERATOR_DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(peer.write().await, "addmod:pr:82368\r\n");
+    // Preserve the existing server mask without injecting the UnbanAll bit.
+    handle
+        .update_moderator("alice", ModeratorPermissions::from_bits_retain(387070))
+        .await
+        .unwrap();
+    assert_eq!(peer.write().await, "updmod:alice:387070\r\n");
+    room.close().await;
+}
+
+#[tokio::test]
+async fn moderator_actions_page_preserves_payloads_with_internal_commas() {
+    let (mut room, mut peer) = room(options()).await;
+    room.handle()
+        .request_moderator_actions(true, 0, 50)
+        .await
+        .unwrap();
+    assert_eq!(peer.write().await, "getmodactions:prev:0:50\r\n");
+    peer.emit("modactions:7151984,emod,yr,192.0.2.1,kazu,1797501063,[82368,65984];7152297,rmod,yr,192.0.2.1,rno,1797578397,");
+    let RoomEvent::ModeratorActions(actions) = room.read_event().await.unwrap() else {
+        panic!("expected actions page");
+    };
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].extra, "[82368,65984]");
+    assert_eq!(actions[0].timestamp, 1797501063);
+    assert!(actions[1].extra.is_empty());
+    room.close().await;
+}
+
+#[tokio::test]
 async fn confirmation_wait_does_not_block_incoming_events_or_other_room_commands() {
     let (mut room, mut peer) = room(options()).await;
     let handle = room.handle();
@@ -792,7 +904,7 @@ async fn pm_deadline_survives_unrelated_traffic_and_old_replies_cannot_satisfy_n
     assert_eq!(next_peer.write().await, "connect:alice\r\n");
     settle().await;
     assert!(!current.is_finished());
-    next_peer.emit("connect:alice:777:offline");
+    next_peer.emit("connect:alice:0:offline");
     assert!(
         matches!(current.await.unwrap(), Ok(AccountLookup::Registered(value)) if value.state == PresenceState::Offline && value.last_active_minutes.is_none())
     );

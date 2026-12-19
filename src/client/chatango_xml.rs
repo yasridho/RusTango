@@ -83,6 +83,18 @@ pub struct MessageBackground {
     pub image_url: Option<String>,
 }
 
+impl MessageBackground {
+    /// Returns the historical AV recording URL when the profile metadata
+    /// advertises video. The flag alone does not establish media availability.
+    pub fn video_url(&self) -> Option<String> {
+        if self.is_video {
+            super::resources::recording_url(&self.account).ok()
+        } else {
+            None
+        }
+    }
+}
+
 /// Widget language codes supported by [`crate::client::language_pack`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WidgetLanguage {
@@ -173,6 +185,19 @@ pub(super) fn parse_room_metadata(room: &str, xml: &str) -> Result<RoomMetadata,
     })
 }
 
+/// Extract just the public premium timestamp, independently of biography fields.
+pub(super) fn parse_profile_expiration(xml: &str) -> Result<Option<u64>, ClientError> {
+    if start_tag(xml, "mod").is_none() {
+        return Err(ClientError::Protocol);
+    }
+    nonempty_element(xml, "d")
+        .map(decode_xml_entities)
+        .transpose()?
+        .map(|value| value.parse::<u64>().map_err(|_| ClientError::Protocol))
+        .transpose()
+        .map(|value| value.filter(|&timestamp| timestamp > 0))
+}
+
 pub(super) fn parse_user_profile(account: &str, xml: &str) -> Result<UserProfile, ClientError> {
     if start_tag(xml, "mod").is_none() {
         return Err(ClientError::Protocol);
@@ -187,12 +212,7 @@ pub(super) fn parse_user_profile(account: &str, xml: &str) -> Result<UserProfile
     let sex = nonempty_element(xml, "s")
         .map(decode_xml_entities)
         .transpose()?;
-    let premium_expires_at = nonempty_element(xml, "d")
-        .map(decode_xml_entities)
-        .transpose()?
-        .map(|value| value.parse::<u64>().map_err(|_| ClientError::Protocol))
-        .transpose()?
-        .filter(|&timestamp| timestamp > 0);
+    let premium_expires_at = parse_profile_expiration(xml)?;
     let location = element(xml, "l")
         .map(|(tag, value)| -> Result<ProfileLocation, ClientError> {
             Ok(ProfileLocation {

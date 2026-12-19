@@ -143,6 +143,25 @@ pub(super) fn parse_http_premium(body: &str) -> Result<PremiumInfo, ClientError>
     )
 }
 
+/// Prefer a direct expiration, then the profile's public timestamp.
+pub(super) fn resolve_expiration(
+    direct: Result<PremiumInfo, ClientError>,
+    profile: Result<Option<u64>, ClientError>,
+) -> Result<Option<u64>, ClientError> {
+    match (direct, profile) {
+        (
+            Ok(PremiumInfo {
+                expires_at: Some(timestamp),
+                ..
+            }),
+            _,
+        ) => Ok(Some(timestamp)),
+        (_, Ok(Some(timestamp))) => Ok(Some(timestamp)),
+        (Ok(_), Ok(None)) => Ok(None),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
 fn parse_expiration(value: &str) -> Result<Option<u64>, ClientError> {
     if value.is_empty() {
         return Ok(None);
@@ -163,6 +182,30 @@ fn parse_expiration(value: &str) -> Result<Option<u64>, ClientError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_only_gift_reply_uses_the_public_profile_expiration() {
+        let direct = parse_http_premium("p=210");
+        let profile =
+            super::super::chatango_xml::parse_profile_expiration("<mod><d>1801233684</d></mod>");
+        assert_eq!(resolve_expiration(direct, profile), Ok(Some(1801233684)));
+        assert_eq!(
+            resolve_expiration(parse_http_premium("p=200:1800000000"), Ok(Some(1801233684))),
+            Ok(Some(1800000000))
+        );
+        assert_eq!(
+            resolve_expiration(parse_http_premium("p=210"), Ok(None)),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_expiration(Err(ClientError::Timeout), Ok(Some(1801233684))),
+            Ok(Some(1801233684))
+        );
+        assert_eq!(
+            resolve_expiration(parse_http_premium("p=210"), Err(ClientError::Timeout)),
+            Err(ClientError::Timeout)
+        );
+    }
 
     #[test]
     fn categories_preserve_unavailable_expired_and_unknown_states() {

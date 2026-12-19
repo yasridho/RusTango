@@ -233,6 +233,25 @@ asynchronous HTTPS. The library does not depend on a bot application or its data
 
 ## Public account metadata and resource URLs
 
+A session can apply the account's saved font and name colors by assigning the
+returned `MessageStyle` to `SessionOptions::message_style`. The library escapes
+plain text, places name-color tags before font tags, and preserves intentional
+leading font markup. A stored background uses `MessageStyle::background_enabled`
+and the session's `set_background_mode`; the server controls the actual saved
+background image/color and entitlement.
+
+PM `request_block_list`, `block_account`, and `unblock_account` write the
+corresponding commands and expose block-list and unblocked events. A user's
+offline `connect` response cannot establish whether that user has blocked
+the authenticated account. Moderator logs are available through
+`RoomHandle::request_moderator_actions` and `RoomEvent::ModeratorActions`, subject
+to the room's permission mask.
+
+`premium_expiration(account)` reads the reported expiration from public premium
+metadata, preferring a date supplied by `/isprem` and falling back to the
+`<d>` timestamp in the account's public mini-profile. This keeps category-only
+premium responses separate from the availability of expiration history.
+
 `premium_status(account)` and `message_style(account)` are independent async HTTP
 reads. They need no room, PM login, credentials, or environment configuration.
 Public reads share a connection pool and at most 16 concurrent requests. Each
@@ -297,6 +316,10 @@ nondefault ports, query strings, fragments and mismatched account initials.
 `MessageBackground::recording_revision` retains the positive `hasrec` value, with
 missing or zero represented by `None`. Its stored units are not assumed, so it is
 not automatically converted to a date or recording-enabled flag.
+`MessageBackground::video_url()` returns the historical AV recording link when
+`is_video` is set. `recording_url` constructs the original Flash client path
+on `m1.chatango.com` independently of the flag. These are legacy HTTP links;
+the library does not download the recording or verify its availability.
 
 ### Migrating from 0.1 to 0.2
 

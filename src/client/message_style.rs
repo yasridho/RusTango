@@ -1,4 +1,4 @@
-//! Saved Chatango presentation settings. Reading them never changes outgoing messages.
+//! Saved and explicitly applied Chatango presentation settings.
 #![deny(missing_docs)]
 
 use super::ClientError;
@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 /// [`crate::client::message_style`] merges supplied fields over Chatango's widget
 /// defaults, checks known field types, and retains unrecognized fields. Numeric
 /// settings such as font size remain strings because that is the source format.
-/// These preferences are data: neither fetching nor constructing this value
-/// applies formatting to a room or PM session.
+/// Fetching preferences does not change an existing session. Set
+/// [`SessionOptions::message_style`](crate::client::SessionOptions::message_style)
+/// when opening a room or PM session to apply them to outgoing messages.
 ///
 /// [`Default`] supplies Chatango defaults: font identifier `"0"`, font size `"11"`,
 /// empty colors, no bold/italics/underline, styles enabled and background `"0"`.
@@ -72,6 +73,108 @@ impl Default for MessageStyle {
     }
 }
 
+impl MessageStyle {
+    /// Whether the saved background preference requests the account background.
+    /// The server still applies its premium and room restrictions.
+    pub fn background_enabled(&self) -> bool {
+        self.use_background == "1"
+    }
+
+    /// Builds a room font tag using the configured font face and size.
+    /// An explicit color can be used for intentional highlighting.
+    pub fn room_font_tag(&self, color: &str) -> Result<String, ClientError> {
+        let (_, font, size, _) = self.validated_fields()?;
+        if !valid_color(color) || color.is_empty() {
+            return Err(ClientError::Protocol);
+        }
+        Ok(format!("<f x{size:02}{color}=\"{font}\">"))
+    }
+
+    /// Applies account name and default font settings to a room message.
+    /// Existing leading font markup is preserved as the initial font selection.
+    /// Name color precedes the font tag, as in the widget protocol.
+    pub fn room_markup(&self, content: &str, markup: bool) -> Result<String, ClientError> {
+        if content.is_empty() {
+            return Err(ClientError::Protocol);
+        }
+        let content = if markup {
+            content.to_owned()
+        } else {
+            crate::room::escape_text(content)
+        };
+        if !self.styles_on {
+            return Ok(content);
+        }
+        let (name, _, _, text) = self.validated_fields()?;
+        let mut output = String::new();
+        let body = if let Some((tag, rest)) = content
+            .strip_prefix("<n")
+            .and_then(|value| value.split_once("/>"))
+        {
+            output.push_str(&format!("<n{tag}/>"));
+            rest
+        } else {
+            if !name.is_empty() {
+                output.push_str(&format!("<n{name}/>"));
+            }
+            content.as_str()
+        };
+        if !body.starts_with("<f ") && !text.is_empty() {
+            output.push_str(&self.room_font_tag(text)?);
+        }
+        output.push_str(body);
+        Ok(output)
+    }
+
+    /// Escapes ordinary PM text and applies the same saved name and font
+    /// preferences using Chatango's private-message envelope.
+    pub fn pm_markup(&self, content: &str) -> Result<String, ClientError> {
+        if content.is_empty() {
+            return Err(ClientError::Protocol);
+        }
+        let content = crate::pm::escape_text(content);
+        if !self.styles_on {
+            return Ok(format!("<m v=\"1\">{content}</m>"));
+        }
+        let (name, font, size, text) = self.validated_fields()?;
+        let name = if name.is_empty() {
+            String::new()
+        } else {
+            format!("<n{name}/>")
+        };
+        let text = if text.is_empty() {
+            content
+        } else {
+            format!("<g x{size:02}s{text}=\"{font}\">{content}</g>")
+        };
+        Ok(format!("{name}<m v=\"1\">{text}</m>"))
+    }
+
+    fn validated_fields(&self) -> Result<(&str, &str, u8, &str), ClientError> {
+        let size = self
+            .font_size
+            .parse::<u8>()
+            .map_err(|_| ClientError::Protocol)?;
+        if !valid_color(&self.name_color)
+            || !valid_color(&self.text_color)
+            || self.font_family.is_empty()
+            || self.font_family.len() > 2
+            || !self.font_family.bytes().all(|byte| byte.is_ascii_digit())
+            || !self.font_size.bytes().all(|byte| byte.is_ascii_digit())
+            || !(8..=99).contains(&size)
+        {
+            return Err(ClientError::Protocol);
+        }
+        Ok((&self.name_color, &self.font_family, size, &self.text_color))
+    }
+}
+
+fn valid_color(value: &str) -> bool {
+    value.is_empty()
+        || ((value.len() == 3 || value.len() == 6)
+            && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 pub(super) fn parse_message_style(bytes: &[u8]) -> Result<MessageStyle, ClientError> {
     let value: Value = serde_json::from_slice(bytes).map_err(|_| ClientError::Protocol)?;
     let Value::Object(mut fields) = value else {
@@ -119,6 +222,35 @@ fn boolean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_style_preserves_intentional_font_spans_without_duplicate_prefixes() {
+        let style = MessageStyle {
+            name_color: "8e8c8f".into(),
+            text_color: "d4d5d7".into(),
+            font_family: "2".into(),
+            font_size: "11".into(),
+            use_background: "1".into(),
+            ..MessageStyle::default()
+        };
+        assert_eq!(
+            style.room_markup("hello <world>", false).unwrap(),
+            "<n8e8c8f/><f x11d4d5d7=\"2\">hello &lt;world&gt;"
+        );
+        assert_eq!(
+            style.room_markup("<f xE5E7EB='0'>hello", true).unwrap(),
+            "<n8e8c8f/><f xE5E7EB='0'>hello"
+        );
+        assert_eq!(
+            style.room_markup("<n000/>hello", true).unwrap(),
+            "<n000/><f x11d4d5d7=\"2\">hello"
+        );
+        assert_eq!(
+            style.pm_markup("hello").unwrap(),
+            "<n8e8c8f/><m v=\"1\"><g x11sd4d5d7=\"2\">hello</g></m>"
+        );
+        assert!(style.background_enabled());
+    }
 
     #[test]
     fn saved_preferences_override_only_the_supplied_defaults_and_keep_new_fields() {

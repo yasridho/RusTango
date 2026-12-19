@@ -23,7 +23,9 @@ pub use chatango_xml::{
 pub use message_style::MessageStyle;
 pub use moderator::{ModeratorOperation, ModeratorPermission, ModeratorPermissions, RoomModerator};
 pub use premium::{PremiumInfo, PremiumStatus};
-pub use resources::{profile_resources, uploaded_image_urls, ProfileResources, UploadedImageUrls};
+pub use resources::{
+    profile_resources, recording_url, uploaded_image_urls, ProfileResources, UploadedImageUrls,
+};
 pub use room_content::{AnnouncementSettings, RoomAnnouncement};
 
 use crate::room::{room_host, room_markup, room_message, SendError};
@@ -34,7 +36,7 @@ use room_content::{parse_content_event, HISTORY_BATCH_SIZE};
 use rustls_http::RustlsHttp;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_int;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tungstenite_websocket::TungsteniteWebSocket;
 
 #[cfg(test)]
@@ -216,8 +218,10 @@ pub struct Presence {
     pub account: String,
     pub state: PresenceState,
     pub idle_minutes: Option<u32>,
-    /// Minutes since an offline account was last active. Chatango's official
-    /// client displays this `presence` field as "Last on".
+    /// Reported last-active age in whole minutes for an offline account.
+    /// `presence` supplies minutes directly; `connect` supplies a Unix-seconds
+    /// value, converted relative to the local clock. Zero or unavailable
+    /// timestamps are represented as `None`.
     pub last_active_minutes: Option<u32>,
 }
 
@@ -304,6 +308,10 @@ pub enum PmEvent {
     IdleUpdate { account: String, active: bool },
     /// Server reply to removing an account from the friend list.
     ContactRemoved { account: String },
+    /// The authenticated account's current PM block list.
+    BlockList(Vec<String>),
+    /// Acknowledgement that the authenticated account unblocked this user.
+    Unblocked { account: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +367,22 @@ pub struct RoomParticipant {
 }
 
 impl RoomParticipant {
+    /// Derives the anonymous display name from the participant's connection
+    /// timestamp and PUID, using the widget's session timestamp seed algorithm.
+    /// A participant without sufficient numeric session evidence has no derived name.
+    pub fn anonymous_display_name(&self) -> Option<String> {
+        if self.account.is_some() || self.temporary_name.is_some() {
+            return None;
+        }
+        let puid = self.puid.as_deref()?;
+        if puid.len() != 8 || !puid.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let seconds = self.server_timestamp_millis? / 1000;
+        let seed = format!("{:04}", seconds % 10_000);
+        Some(format!("!anon{}", crate::anonymous_id(&seed, puid)))
+    }
+
     pub fn identity(&self) -> Option<String> {
         self.account.clone().or_else(|| {
             self.temporary_name
@@ -366,6 +390,26 @@ impl RoomParticipant {
                 .map(|name| format!("#{}", name.to_lowercase()))
         })
     }
+}
+
+/// A moderator log record. The action code and extra data are retained as
+/// supplied by Chatango so unfamiliar historical actions remain readable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeratorActionRecord {
+    /// Server action ID, usable as a pagination offset.
+    pub id: u64,
+    /// Server action code, such as amod, rmod, or emod.
+    pub action: String,
+    /// Account that performed the action.
+    pub moderator: String,
+    /// Moderator IP address when the server exposes it. Treat as private data.
+    pub ip: Option<std::net::IpAddr>,
+    /// Affected account, if the action has a specific target.
+    pub target: Option<String>,
+    /// Action time in Unix seconds.
+    pub timestamp: u64,
+    /// Original action-specific payload, including JSON or encoded text.
+    pub extra: String,
 }
 
 /// Ordered room content, state updates and server notices.
@@ -424,11 +468,15 @@ pub enum RoomEvent {
     ModeratorChangeRejected {
         operation: ModeratorOperation,
         code: Option<u32>,
+        /// Target account when the server includes it after the error code.
+        account: Option<String>,
     },
     /// Last observed room access and content settings.
     Settings(RoomSettings),
     /// The ban-list snapshot supplied by the server.
     BanList(Vec<BanRecord>),
+    /// One page of moderator action history.
+    ModeratorActions(Vec<ModeratorActionRecord>),
     /// Configured banned-word list.
     BannedWords(Vec<String>),
     /// A ban reported by the server.
@@ -565,6 +613,24 @@ pub async fn user_profile(account: &str) -> Result<UserProfile, ClientError> {
 /// ```
 pub async fn premium_status(account: &str) -> Result<PremiumInfo, ClientError> {
     RustlsHttp::premium_status(account).await
+}
+
+/// Reads an account's reported premium expiration as Unix seconds.
+///
+/// Public `/isprem` responses often supply only a category (for example
+/// `p=210`), while the account's `mod1.xml` profile supplies the expiration
+/// in its `<d>` element. Both are fetched concurrently, with a direct
+/// expiration taking precedence when available. No credentials are needed.
+///
+/// Returns `Ok(None)` when both sources succeed without a positive timestamp.
+/// A request failure is returned if neither source supplies a usable date.
+/// The date does not change the classification from [`premium_status`].
+pub async fn premium_expiration(account: &str) -> Result<Option<u64>, ClientError> {
+    let (direct, profile) = tokio::join!(
+        RustlsHttp::premium_status(account),
+        RustlsHttp::profile_expiration(account),
+    );
+    premium::resolve_expiration(direct, profile)
 }
 
 /// Reads saved presentation preferences from an account's `msgstyles.json`.
@@ -893,6 +959,24 @@ impl PmInbox {
             .await
     }
 
+    pub(super) async fn request_block_list(&mut self) -> Result<(), ClientError> {
+        self.socket.send_text("getblock\r\n").await
+    }
+
+    pub(super) async fn block_account(&mut self, account: &str) -> Result<(), ClientError> {
+        let account = resources::normalized_handle(account)?;
+        self.socket
+            .send_text(&format!("block:{account}:{account}:S\r\n"))
+            .await
+    }
+
+    pub(super) async fn unblock_account(&mut self, account: &str) -> Result<(), ClientError> {
+        let account = resources::normalized_handle(account)?;
+        self.socket
+            .send_text(&format!("unblock:{account}\r\n"))
+            .await
+    }
+
     pub async fn request_premium(&mut self) -> Result<(), ClientError> {
         self.socket.send_text("getpremium\r\n").await
     }
@@ -954,6 +1038,21 @@ impl PmInbox {
                 ))
             }
             "kickingoff" => return Err(ClientError::SessionReplaced),
+            "block_list" | "blocklist" => {
+                let (_, data) = frame.split_once(':').unwrap_or((frame, ""));
+                let accounts = data
+                    .split(':')
+                    .filter(|value| !value.is_empty())
+                    .map(resources::normalized_handle)
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(Some(PmEvent::BlockList(accounts)));
+            }
+            "unblocked" => {
+                let (_, account) = frame.split_once(':').ok_or(ClientError::Protocol)?;
+                return Ok(Some(PmEvent::Unblocked {
+                    account: resources::normalized_handle(account)?,
+                }));
+            }
             "premium" => return parse_premium(frame).map(|info| Some(PmEvent::Premium(info))),
             _ => {}
         }
@@ -1157,7 +1256,7 @@ fn parse_contact_last_active_at(value: &str) -> Result<Option<u64>, ClientError>
 
 fn parse_account_lookup(frame: &str) -> Result<Option<AccountLookup>, ClientError> {
     let fields: Vec<_> = frame.split(':').collect();
-    let ["connect", account, idle, state] = fields.as_slice() else {
+    let ["connect", account, value, state] = fields.as_slice() else {
         return Ok(None);
     };
     let account = crate::canonical_name(account).ok_or(ClientError::Protocol)?;
@@ -1165,7 +1264,7 @@ fn parse_account_lookup(frame: &str) -> Result<Option<AccountLookup>, ClientErro
         "online" => AccountLookup::Registered(Presence {
             account,
             state: PresenceState::Online,
-            idle_minutes: Some(idle.parse::<u32>().map_err(|_| ClientError::Protocol)?),
+            idle_minutes: Some(value.parse::<u32>().map_err(|_| ClientError::Protocol)?),
             last_active_minutes: None,
         }),
         "app" => AccountLookup::Registered(Presence {
@@ -1178,13 +1277,23 @@ fn parse_account_lookup(frame: &str) -> Result<Option<AccountLookup>, ClientErro
             account,
             state: PresenceState::Offline,
             idle_minutes: None,
-            last_active_minutes: None,
+            last_active_minutes: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|now| offline_connect_age(value, now.as_secs())),
         }),
         "nouser" => AccountLookup::NotFound { account },
         "invalid" => AccountLookup::Invalid { account },
         _ => return Err(ClientError::Protocol),
     };
     Ok(Some(lookup))
+}
+
+/// Converts the offline connect field without turning missing or future
+/// timestamps into a fictitious last-online time.
+fn offline_connect_age(value: &str, now_seconds: u64) -> Option<u32> {
+    let timestamp = value.parse::<u64>().ok().filter(|&value| value != 0)?;
+    u32::try_from(now_seconds.checked_sub(timestamp)? / 60).ok()
 }
 
 impl JoinedRoom {
@@ -1331,11 +1440,18 @@ impl JoinedRoom {
         permissions: ModeratorPermissions,
     ) -> Result<(), ClientError> {
         self.require_edit_moderators()?;
-        validate_moderator_permissions(permissions)?;
+        let account = resources::normalized_handle(account)?;
+        let previous = self
+            .moderator(&account)
+            .map(|record| record.permissions)
+            .unwrap_or_default();
+        let missing = permissions.newly_missing_edit_moderator_dependencies(previous);
+        if missing.bits() != 0 {
+            return Err(ClientError::InvalidModeratorPermissions { missing });
+        }
         if !permissions.can_write_back() {
             return Err(ClientError::Protocol);
         }
-        let account = resources::normalized_handle(account)?;
         self.send_command("updmod", &[&account, &permissions.bits().to_string()])
             .await
     }
@@ -1358,6 +1474,38 @@ impl JoinedRoom {
         self.require_edit_moderators()?;
         let account = resources::normalized_handle(account)?;
         self.send_command("removemod", &[&account]).await
+    }
+
+    /// Request moderator actions before (prev) or after (next) an action ID.
+    pub async fn request_moderator_actions(
+        &mut self,
+        previous: bool,
+        offset: u64,
+        count: u32,
+    ) -> Result<(), ClientError> {
+        if self.role() != RoomRole::Owner
+            && !self
+                .moderator(&self.session.username)
+                .is_some_and(|record| {
+                    record
+                        .permissions
+                        .contains(ModeratorPermission::SeeModeratorActions)
+                })
+        {
+            return Err(ClientError::DeliveryDenied);
+        }
+        if !(1..=50).contains(&count) {
+            return Err(ClientError::Protocol);
+        }
+        self.send_command(
+            "getmodactions",
+            &[
+                if previous { "prev" } else { "next" },
+                &offset.to_string(),
+                &count.to_string(),
+            ],
+        )
+        .await
     }
 
     pub async fn request_ban_list(&mut self) -> Result<(), ClientError> {
@@ -1541,23 +1689,30 @@ impl JoinedRoom {
                 return Ok(Some(RoomEvent::ModeratorChangeRejected {
                     operation: ModeratorOperation::Create,
                     code: parse_optional_error_code(fields)?,
+                    account: fields.split(':').nth(1).and_then(participant_value),
                 }))
             }
             "updatemoderr" => {
                 return Ok(Some(RoomEvent::ModeratorChangeRejected {
                     operation: ModeratorOperation::Update,
                     code: parse_optional_error_code(fields)?,
+                    account: fields.split(':').nth(1).and_then(participant_value),
                 }))
             }
             "removemoderr" => {
                 return Ok(Some(RoomEvent::ModeratorChangeRejected {
                     operation: ModeratorOperation::Delete,
                     code: parse_optional_error_code(fields)?,
+                    account: fields.split(':').nth(1).and_then(participant_value),
                 }))
             }
             "groupflagsupdate" => {
                 self.session.update_room_state(trimmed);
                 return Ok(Some(RoomEvent::Settings(self.settings())));
+            }
+            "modactions" => {
+                return parse_moderator_actions(fields)
+                    .map(|value| Some(RoomEvent::ModeratorActions(value)))
             }
             "blocklist" => {
                 return parse_ban_records(fields).map(|value| Some(RoomEvent::BanList(value)))
@@ -1775,6 +1930,28 @@ fn participant_value(value: &str) -> Option<String> {
     (!value.is_empty() && !value.eq_ignore_ascii_case("none"))
         .then(|| crate::canonical_name(value))
         .flatten()
+}
+
+fn parse_moderator_actions(fields: &str) -> Result<Vec<ModeratorActionRecord>, ClientError> {
+    fields
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let values: Vec<_> = entry.splitn(7, ',').collect();
+            let [id, action, moderator, ip, target, timestamp, extra] = values.as_slice() else {
+                return Err(ClientError::Protocol);
+            };
+            Ok(ModeratorActionRecord {
+                id: id.parse().map_err(|_| ClientError::Protocol)?,
+                action: (*action).to_owned(),
+                moderator: (*moderator).to_lowercase(),
+                ip: ip.parse().ok(),
+                target: participant_value(target),
+                timestamp: timestamp.parse().map_err(|_| ClientError::Protocol)?,
+                extra: (*extra).to_owned(),
+            })
+        })
+        .collect()
 }
 
 fn parse_server_timestamp(value: &str) -> Option<u64> {
@@ -2881,7 +3058,7 @@ mod tests {
                 "ok:user:123:M:User:1000:127.0.0.1::0",
                 "inited",
                 "addmoderr:2",
-                "updatemoderr:4",
+                "updatemoderr:2:pr",
                 "removemoderr",
             ]
             .into_iter()
@@ -2900,21 +3077,24 @@ mod tests {
             room.read_event().await.unwrap(),
             RoomEvent::ModeratorChangeRejected {
                 operation: ModeratorOperation::Create,
-                code: Some(2)
+                code: Some(2),
+                account: None
             }
         ));
         assert!(matches!(
             room.read_event().await.unwrap(),
             RoomEvent::ModeratorChangeRejected {
                 operation: ModeratorOperation::Update,
-                code: Some(4)
-            }
+                code: Some(2),
+                account: Some(account)
+            } if account == "pr"
         ));
         assert!(matches!(
             room.read_event().await.unwrap(),
             RoomEvent::ModeratorChangeRejected {
                 operation: ModeratorOperation::Delete,
-                code: None
+                code: None,
+                account: None
             }
         ));
     }
@@ -3079,6 +3259,27 @@ mod tests {
             );
         }
         assert_eq!(parse_contact_last_active_at("0"), Ok(Some(0)));
+    }
+
+    #[test]
+    fn offline_connect_converts_server_epoch_to_elapsed_minutes() {
+        assert_eq!(offline_connect_age("1796793987", 1_796_801_187), Some(120));
+        for value in ["0", "None", "", "-1", "invalid", "1796801188"] {
+            assert_eq!(offline_connect_age(value, 1_796_801_187), None, "{value}");
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let frame = format!("connect:yr:{}:offline", now - 7_200);
+        assert!(matches!(
+            parse_account_lookup(&frame).unwrap(),
+            Some(AccountLookup::Registered(Presence {
+                state: PresenceState::Offline,
+                last_active_minutes: Some(120),
+                ..
+            }))
+        ));
     }
 
     #[tokio::test]
