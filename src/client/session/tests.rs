@@ -1481,3 +1481,66 @@ async fn pm_unavailable_recipient_releases_setup_without_sending() {
     assert_eq!(inbox.status(), ConnectionStatus::Connected);
     inbox.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn room_login_and_pm_reconnect_share_the_server_session_field() {
+    let session = LoginSession::new("User");
+    let mut settings = options();
+    settings.login_session = Some(session.clone());
+    let waiter = tokio::spawn({
+        let session = session.clone();
+        async move { session.wait_for_id().await }
+    });
+    settle().await;
+    assert!(!waiter.is_finished());
+    let (joined, _room_peer) = room(settings.clone()).await;
+    waiter.await.unwrap();
+    assert!(settings.session_for("someoneelse").is_none());
+    assert!(!format!("{settings:?}").contains("123"));
+
+    let (connection, mut peer) = Peer::pair();
+    peer.emit("seller_name:user:456");
+    peer.emit("OK");
+    let mut inbox = PmInbox::login_over(connection, "test-token", settings.clone())
+        .await
+        .unwrap();
+    assert_eq!(peer.write().await, "tlogin:test-token:2:123\0");
+    let handle = inbox.handle();
+    assert_eq!(session.current(), "456");
+    assert!(handle.login_included_session_id());
+    handle.initialize_lists().await.unwrap();
+    assert_eq!(peer.write().await, "settings\r\n");
+    assert_eq!(peer.write().await, "wl\r\n");
+    peer.emit("seller_name:user:9876543210123456");
+    peer.emit("seller_name:somebodyelse:555");
+    peer.emit("seller_name:user:bad\r\nmsg");
+    peer.emit("settings:0:1:0");
+    peer.emit("wl:");
+    assert!(matches!(
+        inbox.read_event().await.unwrap(),
+        PmEvent::ContactList(_)
+    ));
+    inbox.close().await;
+    let (connection, mut peer) = Peer::pair();
+    peer.emit("OK");
+    let replacement = PmInbox::login_over(connection, "new-token", settings)
+        .await
+        .unwrap();
+    assert_eq!(peer.write().await, "tlogin:new-token:2:9876543210123456\0");
+    replacement.close().await;
+    joined.close().await;
+}
+
+#[tokio::test]
+async fn pm_standalone_login_omits_empty_session_id_and_waits_for_ok() {
+    let mut settings = options();
+    settings.login_session = Some(LoginSession::new("user"));
+    let (connection, mut peer) = Peer::pair();
+    let login = tokio::spawn(PmInbox::login_over(connection, "test-token", settings));
+    assert_eq!(peer.write().await, "tlogin:test-token:2\0");
+    assert!(!login.is_finished());
+    peer.emit("OK");
+    let inbox = login.await.unwrap().unwrap();
+    assert!(!inbox.handle().login_included_session_id());
+    inbox.close().await;
+}

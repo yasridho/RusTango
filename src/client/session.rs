@@ -3,11 +3,56 @@
 use super::protocol::{self, *};
 use async_trait::async_trait;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
+
+/// In-memory equivalent of Chatango's session_id cookie for one account.
+/// Clone this into the room and PM options that belong to that account.
+/// Credentials and PM tokens are acquired separately.
+#[derive(Clone)]
+pub struct LoginSession {
+    account: String,
+    id: watch::Sender<String>,
+}
+
+impl std::fmt::Debug for LoginSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoginSession([redacted])")
+    }
+}
+
+impl LoginSession {
+    /// Starts a fresh session with no server-assigned identifier.
+    pub fn new(account: &str) -> Self {
+        Self {
+            account: account.to_ascii_lowercase(),
+            id: watch::Sender::new(String::new()),
+        }
+    }
+
+    /// Waits for a room or PM handshake to supply its identifier.
+    pub async fn wait_for_id(&self) {
+        let mut receiver = self.id.subscribe();
+        let _ = receiver.wait_for(|value| !value.is_empty()).await;
+    }
+
+    pub(super) fn current(&self) -> String {
+        self.id.borrow().clone()
+    }
+
+    pub(super) fn remember(&self, account: &str, id: &str) {
+        if self.account.eq_ignore_ascii_case(account)
+            && !id.is_empty()
+            && id.len() <= 64
+            && id.bytes().all(|c| c.is_ascii_digit())
+        {
+            self.id.send_replace(id.to_owned());
+        }
+    }
+}
 
 /// Buffer, deadline and reconnect settings shared by room and PM sessions.
 ///
@@ -33,6 +78,8 @@ use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 /// ```
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
+    /// Share the server-issued session identifier across this account's connections.
+    pub login_session: Option<LoginSession>,
     /// Maximum unread events. Overflow terminates the session; buffered events
     /// remain readable before the terminal error.
     pub event_capacity: usize,
@@ -65,6 +112,7 @@ pub struct ReconnectOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            login_session: None,
             message_style: None,
             event_capacity: 512,
             command_capacity: 128,
@@ -79,6 +127,13 @@ impl Default for SessionOptions {
 }
 
 impl SessionOptions {
+    fn session_for(&self, account: &str) -> Option<LoginSession> {
+        self.login_session
+            .as_ref()
+            .filter(|session| session.account.eq_ignore_ascii_case(account))
+            .cloned()
+    }
+
     fn validate(&self) -> Result<(), ClientError> {
         let now = Instant::now();
         if self.event_capacity == 0
@@ -286,6 +341,7 @@ trait RoomConnector: Send + Sync {
 }
 
 struct RoomCredentials {
+    session: Option<LoginSession>,
     room: String,
     account: String,
     password: String,
@@ -294,7 +350,9 @@ struct RoomCredentials {
 #[async_trait]
 impl RoomConnector for RoomCredentials {
     async fn login(&self) -> Result<protocol::RoomSession, ClientError> {
-        protocol::RoomSession::login(&self.room, &self.account, &self.password).await
+        let room = protocol::RoomSession::login(&self.room, &self.account, &self.password).await?;
+        room.remember_session(self.session.as_ref());
+        Ok(room)
     }
 }
 
@@ -352,6 +410,7 @@ impl RoomSession {
     ) -> Result<Self, ClientError> {
         options.validate()?;
         let factory: Arc<dyn RoomConnector> = Arc::new(RoomCredentials {
+            session: options.session_for(account),
             room: room.to_owned(),
             account: account.to_owned(),
             password: password.to_owned(),
@@ -402,6 +461,7 @@ impl RoomSession {
         )
         .await
         .map_err(|_| ClientError::Timeout)??;
+        inner.remember_session(options.session_for(account).as_ref());
         Ok(Self {
             inner,
             factory: None,
@@ -1275,6 +1335,7 @@ trait PmConnector: Send + Sync {
 }
 
 struct PmCredentials {
+    session: Option<LoginSession>,
     account: String,
     password: String,
 }
@@ -1282,7 +1343,7 @@ struct PmCredentials {
 #[async_trait]
 impl PmConnector for PmCredentials {
     async fn login(&self) -> Result<protocol::PmInbox, ClientError> {
-        protocol::PmInbox::login(&self.account, &self.password).await
+        protocol::PmInbox::login(&self.account, &self.password, self.session.clone()).await
     }
 }
 
@@ -1303,6 +1364,7 @@ impl PmInbox {
     ) -> Result<Self, ClientError> {
         options.validate()?;
         let factory: Arc<dyn PmConnector> = Arc::new(PmCredentials {
+            session: options.session_for(account),
             account: account.into(),
             password: password.into(),
         });
@@ -1319,7 +1381,7 @@ impl PmInbox {
         options.validate()?;
         let inbox = timeout(
             options.operation_timeout,
-            protocol::PmInbox::open_over(connection, token, ""),
+            protocol::PmInbox::open_with_session(connection, token, options.login_session.clone()),
         )
         .await
         .map_err(|_| ClientError::Timeout)??;
@@ -1495,6 +1557,7 @@ impl PmContactList {
 }
 
 enum PmAction {
+    InitializeLists,
     AutoIdle,
     Idle(bool),
     Disconnect(String),
@@ -1531,6 +1594,12 @@ impl PmCommand {
 }
 
 impl PmHandle {
+    /// Whether the last accepted token login included the optional session field.
+    /// Exposes only the frame shape for diagnostics.
+    pub fn login_included_session_id(&self) -> bool {
+        self.diagnostics.sent_session_id.load(Ordering::Acquire)
+    }
+
     /// Static command family for a malformed PM frame, available after closure.
     /// No raw command, account or message is retained.
     pub fn protocol_failure_family(&self) -> Option<&'static str> {
@@ -1651,6 +1720,12 @@ impl PmHandle {
     /// Marks the authenticated account idle (true) or active (false).
     pub async fn set_idle(&self, idle: bool) -> Result<(), ClientError> {
         self.execute(PmAction::Idle(idle)).await
+    }
+
+    /// Requests PM settings and subscribes to the contact list as the web
+    /// client does after OK. Returns after the writes, even if replies are late.
+    pub async fn initialize_lists(&self) -> Result<(), ClientError> {
+        self.execute(PmAction::InitializeLists).await
     }
 
     /// Enables Chatango's 60-second inactivity timer for this session. Incoming
@@ -1813,6 +1888,7 @@ fn start_pm(
         message_style: options.message_style.clone(),
     });
     let diagnostics = Arc::new(PmDiagnostics {
+        sent_session_id: AtomicBool::new(inbox.sent_session_id),
         failure_family: OnceLock::new(),
         generation: AtomicU64::new(1),
     });
@@ -1862,6 +1938,7 @@ impl Drop for PmDriverState {
 }
 
 struct PmDiagnostics {
+    sent_session_id: AtomicBool,
     generation: AtomicU64,
     failure_family: OnceLock<&'static str>,
 }
@@ -1975,6 +2052,9 @@ async fn run_pm(
                                 break 'session;
                             }
                         };
+                        diagnostics
+                            .sent_session_id
+                            .store(inbox.sent_session_id, Ordering::Release);
                         diagnostics.generation.fetch_add(1, Ordering::Release);
                         status.send_replace(ConnectionStatus::Connected);
                         permit.send(PmEvent::Reconnected);
@@ -2128,6 +2208,10 @@ async fn run_pm(
                 }
                 let result = timeout_at(deadline, async {
                     match action {
+                        PmAction::InitializeLists => {
+                            inbox.request_settings().await?;
+                            inbox.request_contacts().await
+                        }
                         PmAction::AutoIdle => {
                             chats.enable();
                             Ok(())

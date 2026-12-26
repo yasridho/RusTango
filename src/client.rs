@@ -134,6 +134,7 @@ pub use protocol::{
 };
 #[doc(inline)]
 pub use session::{
-    send_room_message, ConnectionStatus, Delivery, JoinedRoom, PmHandle, PmInbox, PmSubmission,
-    ReconnectOptions, RoomHandle, RoomSession, RoomState, SessionEvents, SessionOptions,
+    send_room_message, ConnectionStatus, Delivery, JoinedRoom, LoginSession, PmHandle, PmInbox,
+    PmSubmission, ReconnectOptions, RoomHandle, RoomSession, RoomState, SessionEvents,
+    SessionOptions,
 };

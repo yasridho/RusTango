@@ -124,9 +124,12 @@ server recorded the room message, not that anyone read it.
 
 ## Private messages
 
-PM connects directly with the account credentials. No bootstrap room is required.
-The token login omits the optional room-session identifier, matching the captured
-first-party PM client. The network-dependent PM login test is opt-in.
+PM can connect directly with account credentials. Give the room and PM
+`SessionOptions` clones of one `LoginSession::new(account)` to share the
+server-issued `session_id` in memory. Room authentication and PM `seller_name`
+updates populate it. Each PM login still obtains its own HTTP token.
+The login frame is `tlogin:<token>:2[:<session_id>]` terminated by NUL.
+Without an identifier the optional field is omitted. The live login test is opt-in.
 
 ```no_run
 use chatango::client::{ClientError, PmInbox};

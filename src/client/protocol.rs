@@ -533,6 +533,7 @@ fn role_for(
 
 /// A live room socket on which Chatango has accepted the named account.
 pub struct RoomSession {
+    session_id: String,
     pub(super) socket: Box<dyn RoomConnection>,
     pub(super) username: String,
     pub(super) room: String,
@@ -713,6 +714,12 @@ pub async fn language_pack(
 }
 
 impl RoomSession {
+    pub(super) fn remember_session(&self, session: Option<&super::session::LoginSession>) {
+        if let Some(session) = session {
+            session.remember(&self.username, &self.session_id);
+        }
+    }
+
     /// Authenticates briefly to read the room access state, then closes the
     /// socket without joining its history stream.
     pub async fn inspect(
@@ -768,6 +775,7 @@ impl RoomSession {
             socket: Box::new(socket),
             username: username.to_owned(),
             room: room.trim().to_lowercase(),
+            session_id: login.session_id,
             owner: login.owner,
             moderators: login.moderators,
             flags: login.flags,
@@ -864,29 +872,54 @@ pub struct JoinedRoom {
 
 /// The private-message socket has its own login and events.
 pub struct PmInbox {
+    pub(super) sent_session_id: bool,
+    login_session: Option<super::session::LoginSession>,
     pub(super) socket: Box<dyn RoomConnection>,
     frame_events: VecDeque<PmEvent>,
     pub(super) failure_family: Option<&'static str>,
 }
 
 impl PmInbox {
-    pub(super) async fn login(username: &str, password: &str) -> Result<Self, ClientError> {
+    pub(super) async fn login(
+        username: &str,
+        password: &str,
+        session: Option<super::session::LoginSession>,
+    ) -> Result<Self, ClientError> {
         if invalid_credential_field(username) || invalid_credential_field(password) {
             return Err(ClientError::InvalidCredentials);
         }
         let token = RustlsHttp::pm_token(username, password).await?;
-        Self::open_over(
+        Self::open_with_session(
             TungsteniteWebSocket::connect_legacy_pm("c1.chatango.com").await?,
             &token,
-            "",
+            session,
         )
         .await
     }
 
+    pub(super) async fn open_with_session(
+        socket: impl RoomConnection + 'static,
+        token: &str,
+        session: Option<super::session::LoginSession>,
+    ) -> Result<Self, ClientError> {
+        let id = session.as_ref().map(|s| s.current()).unwrap_or_default();
+        Self::authenticate_over(socket, token, &id, session).await
+    }
+
+    #[cfg(test)]
     pub(super) async fn open_over(
+        socket: impl RoomConnection + 'static,
+        token: &str,
+        session_id: &str,
+    ) -> Result<Self, ClientError> {
+        Self::authenticate_over(socket, token, session_id, None).await
+    }
+
+    async fn authenticate_over(
         mut socket: impl RoomConnection + 'static,
         token: &str,
         session_id: &str,
+        login_session: Option<super::session::LoginSession>,
     ) -> Result<Self, ClientError> {
         if invalid_credential_field(token)
             || (!session_id.is_empty() && invalid_credential_field(session_id))
@@ -899,9 +932,11 @@ impl PmInbox {
             format!("tlogin:{token}:2:{session_id}\0")
         };
         socket.send_text(&login).await?;
-        expect_command(&mut socket, "OK").await?;
+        expect_command(&mut socket, "OK", login_session.as_ref()).await?;
         Ok(Self {
             socket: Box::new(socket),
+            sent_session_id: !session_id.is_empty(),
+            login_session,
             frame_events: VecDeque::new(),
             failure_family: None,
         })
@@ -935,6 +970,10 @@ impl PmInbox {
         self.socket
             .send_text(&format!("connect:{}\r\n", account.to_lowercase()))
             .await
+    }
+
+    pub(super) async fn request_settings(&mut self) -> Result<(), ClientError> {
+        self.socket.send_text("settings\r\n").await
     }
 
     pub(super) async fn request_contacts(&mut self) -> Result<(), ClientError> {
@@ -1064,6 +1103,10 @@ impl PmInbox {
 
     fn parse_event_frame(&mut self, frame: &str) -> Result<Option<PmEvent>, ClientError> {
         match command_name(frame) {
+            "seller_name" => {
+                remember_pm_session(self.login_session.as_ref(), frame);
+                return Ok(None);
+            }
             "denied" | "DENIED" | "DENIED_RELAY" | "badlogin" | "badalias" => {
                 return Err(ClientError::LoginDenied)
             }
@@ -2082,6 +2125,7 @@ fn percent_decode(value: &str) -> Result<String, ClientError> {
 }
 
 struct RoomLogin {
+    session_id: String,
     owner: String,
     moderators: BTreeMap<String, ModeratorPermissions>,
     flags: u32,
@@ -2096,7 +2140,7 @@ async fn authenticate(
 ) -> Result<RoomLogin, ClientError> {
     const WIDGET_PROTOCOL_VERSION: u32 = 15;
     socket.send_text("v\0").await?;
-    let version = expect_command(socket, "v").await?;
+    let version = expect_command(socket, "v", None).await?;
     let minimum: u32 = version
         .trim_end_matches(['\r', '\n', '\0'])
         .split(':')
@@ -2110,7 +2154,7 @@ async fn authenticate(
     socket
         .send_text(&room_bauth(room, username, password))
         .await?;
-    let ok = expect_command(socket, "ok").await?;
+    let ok = expect_command(socket, "ok", None).await?;
     let fields: Vec<_> = ok.trim_end_matches(['\r', '\n', '\0']).split(':').collect();
     let [_, owner, session_id, login_type, account, _time, _ip, mods, flags, ..] =
         fields.as_slice()
@@ -2127,6 +2171,7 @@ async fn authenticate(
     let moderator_state = ModeratorState::parse(mods);
     let flags = flags.parse::<u32>().map_err(|_| ClientError::Protocol)?;
     Ok(RoomLogin {
+        session_id: (*session_id).into(),
         role: role_for(&owner, &moderator_state.records, username),
         owner,
         moderators: moderator_state.records,
@@ -2175,15 +2220,27 @@ fn room_bauth(room: &str, username: &str, password: &str) -> String {
     )
 }
 
+fn remember_pm_session(session: Option<&super::session::LoginSession>, frame: &str) {
+    let mut fields = frame
+        .trim_end_matches(['\r', '\n', '\0'])
+        .split(':')
+        .skip(1);
+    if let (Some(session), Some(account), Some(id)) = (session, fields.next(), fields.next()) {
+        session.remember(account, id);
+    }
+}
+
 async fn expect_command(
     socket: &mut dyn RoomConnection,
     expected: &str,
+    session: Option<&super::session::LoginSession>,
 ) -> Result<String, ClientError> {
     for _ in 0..64 {
         let frame = socket.read_text().await?;
         let command = command_name(&frame);
         match command {
             name if name == expected => return Ok(frame),
+            "seller_name" => remember_pm_session(session, &frame),
             "denied" | "DENIED" | "DENIED_RELAY" | "badlogin" | "badalias" => {
                 return Err(ClientError::LoginDenied)
             }
