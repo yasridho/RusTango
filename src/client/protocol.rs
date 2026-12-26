@@ -282,6 +282,39 @@ impl AccountLookup {
     }
 }
 
+/// Recognized preferences in one PM socket `settings` response.
+/// Missing or unfamiliar values are `None`. Reading never changes preferences.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct PmSettings {
+    /// Whether Chatango disables idle-time reporting for this account.
+    pub disable_idle_time: Option<bool>,
+    /// Whether anonymous users may send PMs to this account.
+    pub allow_anon: Option<bool>,
+    /// Whether this account receives email for offline PMs.
+    pub email_offline_msg: Option<bool>,
+}
+
+impl PmSettings {
+    fn parse(frame: &str) -> Option<Self> {
+        let mut fields = frame.split(':').skip(1);
+        let mut settings = Self::default();
+        while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
+            let value = match value {
+                "on" => true,
+                "off" => false,
+                _ => continue,
+            };
+            match key {
+                "disable_idle_time" => settings.disable_idle_time = Some(value),
+                "allow_anon" => settings.allow_anon = Some(value),
+                "email_offline_msg" => settings.email_offline_msg = Some(value),
+                _ => {}
+            }
+        }
+        (settings != Self::default()).then_some(settings)
+    }
+}
+
 /// Ordered PM content, query replies and server notices.
 /// Replies can also satisfy a waiting [`crate::client::PmHandle`] query.
 /// No variant is a positive outgoing-PM delivery acknowledgement.
@@ -299,6 +332,8 @@ pub enum PmEvent {
     AccountLookup(AccountLookup),
     /// Premium category and optional expiry for the connected account.
     Premium(PremiumInfo),
+    /// Known account preferences from the socket settings reply.
+    Settings(PmSettings),
     /// Current friend-list snapshot.
     ContactList(Vec<PmContact>),
     /// Server reply to adding an account to the friend list.
@@ -876,6 +911,8 @@ pub struct PmInbox {
     login_session: Option<super::session::LoginSession>,
     pub(super) socket: Box<dyn RoomConnection>,
     frame_events: VecDeque<PmEvent>,
+    contacts_requested: bool,
+    settings_requested: bool,
     pub(super) failure_family: Option<&'static str>,
 }
 
@@ -938,6 +975,8 @@ impl PmInbox {
             sent_session_id: !session_id.is_empty(),
             login_session,
             frame_events: VecDeque::new(),
+            contacts_requested: false,
+            settings_requested: false,
             failure_family: None,
         })
     }
@@ -973,11 +1012,20 @@ impl PmInbox {
     }
 
     pub(super) async fn request_settings(&mut self) -> Result<(), ClientError> {
-        self.socket.send_text("settings\r\n").await
+        if !self.settings_requested {
+            self.socket.send_text("settings\r\n").await?;
+            self.settings_requested = true;
+        }
+        Ok(())
     }
 
     pub(super) async fn request_contacts(&mut self) -> Result<(), ClientError> {
-        self.socket.send_text("wl\r\n").await
+        // Startup and list_contacts share one subscription. A repeated wl can go unanswered.
+        if !self.contacts_requested {
+            self.socket.send_text("wl\r\n").await?;
+            self.contacts_requested = true;
+        }
+        Ok(())
     }
 
     pub(super) async fn request_add_contact(&mut self, account: &str) -> Result<(), ClientError> {
@@ -1093,6 +1141,7 @@ impl PmInbox {
                 "msg" | "msgoff" => "message",
                 "connect" => "account_lookup",
                 "presence" | "track" => "presence",
+                "settings" => "settings",
                 "premium" => "premium",
                 "block_list" | "blocklist" | "unblocked" => "block_list",
                 _ => "contacts",
@@ -1103,6 +1152,7 @@ impl PmInbox {
 
     fn parse_event_frame(&mut self, frame: &str) -> Result<Option<PmEvent>, ClientError> {
         match command_name(frame) {
+            "settings" => return Ok(PmSettings::parse(frame).map(PmEvent::Settings)),
             "seller_name" => {
                 remember_pm_session(self.login_session.as_ref(), frame);
                 return Ok(None);

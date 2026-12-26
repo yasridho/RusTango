@@ -127,7 +127,7 @@ pub use protocol::{
     AnnouncementSettings, BanRecord, ClientError, DeliveryRejection, LanguagePack,
     MessageBackground, MessageStyle, ModerationTarget, ModeratorActionRecord, ModeratorOperation,
     ModeratorPermission, ModeratorPermissions, ParticipantChangeKind, PmContact, PmContactState,
-    PmEvent, PremiumInfo, PremiumStatus, Presence, PresenceState, ProfileLocation,
+    PmEvent, PmSettings, PremiumInfo, PremiumStatus, Presence, PresenceState, ProfileLocation,
     ProfileResources, RoomAccessMode, RoomAnnouncement, RoomConnection, RoomEvent, RoomMetadata,
     RoomModerator, RoomObservation, RoomParticipant, RoomRole, RoomSettings, UploadedImageUrls,
     UserProfile, WidgetLanguage,

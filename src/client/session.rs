@@ -1724,8 +1724,10 @@ impl PmHandle {
         self.execute(PmAction::Idle(idle)).await
     }
 
-    /// Requests PM settings and subscribes to the contact list as the web
-    /// client does after OK. Returns after the writes, even if replies are late.
+    /// Requests contacts and socket settings once per authenticated connection.
+    /// Calls share the initial contact request with [`Self::list_contacts`].
+    /// Returns after the writes. Read [`PmEvent::Settings`] and
+    /// [`PmEvent::ContactList`] for replies, in either order.
     pub async fn initialize_lists(&self) -> Result<(), ClientError> {
         self.execute(PmAction::InitializeLists).await
     }

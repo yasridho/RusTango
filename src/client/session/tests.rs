@@ -859,8 +859,10 @@ async fn pm_reconnection_discards_the_previous_contact_snapshot() {
     let mut inbox = start_pm(initial, Some(factory), SessionOptions::default());
     first_peer.expect_prefix("tlogin:").await;
     let handle = inbox.handle();
+    handle.initialize_lists().await.unwrap();
     let first = tokio::spawn(async move { handle.list_contacts().await });
     assert_eq!(first_peer.write().await, "wl\r\n");
+    assert_eq!(first_peer.write().await, "settings\r\n");
     first_peer.emit("wl:alice:1700000000:off:0");
     first.await.unwrap().unwrap();
     assert!(matches!(
@@ -875,6 +877,8 @@ async fn pm_reconnection_discards_the_previous_contact_snapshot() {
     let handle = inbox.handle();
     let current = tokio::spawn(async move { handle.list_contacts().await });
     assert_eq!(next_peer.write().await, "wl\r\n");
+    inbox.handle().initialize_lists().await.unwrap();
+    assert_eq!(next_peer.write().await, "settings\r\n");
     next_peer.emit("wl:bob:None:off:0");
     let current = current.await.unwrap().unwrap();
     assert_eq!(current.len(), 1);
@@ -1591,4 +1595,45 @@ async fn pm_warning_after_msg_prevents_a_false_submission_and_keeps_reading() {
         assert!(peer.writes.try_recv().is_err());
         inbox.close().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_startup_shares_subscription_and_reads_preferences_without_writing_them_back() {
+    let (mut inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    handle.initialize_lists().await.unwrap();
+    assert_eq!(peer.write().await, "wl\r\n");
+    assert_eq!(peer.write().await, "settings\r\n");
+    handle.initialize_lists().await.unwrap();
+    let contacts = tokio::spawn(async move { handle.list_contacts().await });
+    settle().await;
+    assert!(!contacts.is_finished());
+    assert!(peer.writes.try_recv().is_err());
+
+    peer.emit("settings:email_offline_msg:on:other:value:disable_idle_time:off:allow_anon:on");
+    assert!(matches!(
+        inbox.read_event().await.unwrap(),
+        PmEvent::Settings(PmSettings {
+            disable_idle_time: Some(false),
+            allow_anon: Some(true),
+            email_offline_msg: Some(true),
+        })
+    ));
+    peer.emit("settings:allow_anon:off:disable_idle_time:unknown:email_offline_msg");
+    assert!(matches!(
+        inbox.read_event().await.unwrap(),
+        PmEvent::Settings(PmSettings {
+            allow_anon: Some(false),
+            disable_idle_time: None,
+            email_offline_msg: None,
+        })
+    ));
+    peer.emit("wl:");
+    assert!(contacts.await.unwrap().unwrap().is_empty());
+    assert!(matches!(
+        inbox.read_event().await.unwrap(),
+        PmEvent::ContactList(_)
+    ));
+    assert!(peer.writes.try_recv().is_err());
+    inbox.close().await;
 }

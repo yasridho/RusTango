@@ -154,6 +154,18 @@ async fn use_pm(account: &str, password: &str, recipient: &str) -> Result<(), Cl
 `PmSubmission` confirms a local socket write. Chatango provides no positive
 PM delivery receipt. Server notices are available as `PmEvent::SendWarning`.
 
+After authentication, call `pm.handle().initialize_lists().await?` to request
+the initial contact list and PM settings. The call completes after writing
+`wl` and `settings`. Each subscription is sent once per socket, even if a
+concurrent `list_contacts` call already requested `wl`. Repeat initialization
+after `PmEvent::Reconnected`. The replies arrive independently as
+`PmEvent::ContactList` and `PmEvent::Settings`. Each settings event contains
+only the recognized fields in that reply. No account preferences are changed.
+
+The browser also reads directory visibility via a separate HTTP request to
+`/flashset`. That read belongs to its privacy controls. The library uses the
+PM socket for messaging and fetches public mini-profiles only on request.
+
 Use `send_chat_message` to open a conversation, track a new recipient, check the
 block list, submit one escaped message and send `disconnect` for that account.
 `send_chat_message` keeps reading the socket for up to one second after writing.
