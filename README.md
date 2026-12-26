@@ -209,6 +209,38 @@ It does not silently drop an event or freeze other sessions. Dropping the event
 receiver stops its session. `close().await` requests shutdown; command handles also
 provide `status()`, and event readers provide `subscribe_status()`.
 
+### PM recovery contract
+
+Split the inbox once. Keep a single reader draining events while cloned handles
+submit commands. Subscribe to status before checking its current value. During
+transient retry, use the attempt number and error variant from `Reconnecting`.
+The first wait uses the configured initial delay. Repeated replacement attempts
+vary over the last 20% of each doubled delay, within the initial and maximum
+bounds. Initial login retains its existing schedule. A rejected login or
+`SessionReplaced` ends the session. Resolve the account conflict before relogin.
+
+`Connected` is set before the ordered `Reconnected` event becomes readable.
+A later failure can supersede that status. Count sockets from one, advancing
+on each `Reconnected`, and compare with `PmHandle::connection_generation()`
+before applying buffered setup replies. Watch updates can coalesce. The
+contact snapshot resets on replacement. Outgoing PMs are submitted once.
+A successful write confirms local submission only.
+
+Keepalive writes use the operation deadline or the earliest active reply
+deadline, whichever comes first. Quiet sockets can remain connected. WebSocket
+control frames are handled by the transport. The empty Chatango keepalive
+has no verified response deadline. A stalled write or expired query causes
+replacement under the configured retry policy.
+
+Unknown extensions are ignored. Malformed known messages, contact updates
+and correlated replies close the session with `Protocol`, since skipping one
+can lose content or misroute a later reply. For diagnostics use
+`PmHandle::protocol_failure_family()`, which returns a static category for
+recognized parser failures. Drain buffered events before handling the terminal
+cause. After overflow assume an event gap. Await `close()` before starting
+another login, or use `close_with_timeout` to abort a stalled driver after a
+grace period. Existing session options and error variants remain compatible.
+
 ## Other Chatango behavior
 
 Typed room operations cover moderation, participants, history, announcements,

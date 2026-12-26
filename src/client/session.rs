@@ -3,7 +3,8 @@
 use super::protocol::{self, *};
 use async_trait::async_trait;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
@@ -183,12 +184,14 @@ impl<E> SessionEvents<E> {
                 Err(mpsc::error::TryRecvError::Empty) => {}
             }
             if matches!(*self.status.borrow(), ConnectionStatus::Closed { .. }) {
-                return Err(self.closed_error());
+                // The driver can enqueue a final event and close between the
+                // first try_recv and this status read.
+                return self.receiver.try_recv().map_err(|_| self.closed_error());
             }
             tokio::select! {
                 event = self.receiver.recv() => return event.ok_or_else(|| self.closed_error()),
                 changed = self.status.changed() => {
-                    if changed.is_err() { return Err(self.closed_error()); }
+                    if changed.is_err() { return self.receiver.try_recv().map_err(|_| self.closed_error()); }
                 }
             }
         }
@@ -905,7 +908,12 @@ fn start_room(
 }
 
 fn publish<E>(events: &mpsc::Sender<E>, event: E) -> Result<(), ClientError> {
-    events.try_send(event).map_err(|error| match error {
+    reserve_event(events)?.send(event);
+    Ok(())
+}
+
+fn reserve_event<E>(events: &mpsc::Sender<E>) -> Result<mpsc::Permit<'_, E>, ClientError> {
+    events.try_reserve().map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => ClientError::EventBufferOverflow,
         mpsc::error::TrySendError::Closed(_) => ClientError::Closed,
     })
@@ -1247,6 +1255,8 @@ async fn run_room(
 #[derive(Clone)]
 pub struct PmHandle {
     commands: mpsc::Sender<PmCommand>,
+    diagnostics: Arc<PmDiagnostics>,
+    driver: tokio::task::AbortHandle,
     lifecycle: Arc<Lifecycle>,
 }
 
@@ -1516,13 +1526,40 @@ impl PmCommand {
 }
 
 impl PmHandle {
+    /// Static command family for a malformed PM frame, available after closure.
+    /// No raw command, account or message is retained.
+    pub fn protocol_failure_family(&self) -> Option<&'static str> {
+        self.diagnostics.failure_family.get().copied()
+    }
+
+    /// One for the first socket, incremented before each replacement becomes
+    /// connected. Each ordered Reconnected event advances the reader by one.
+    pub fn connection_generation(&self) -> u64 {
+        self.diagnostics.generation.load(Ordering::Acquire)
+    }
+
+    /// Shuts down, aborting stalled transport work after the supplied grace
+    /// period. Waits for the driver to release its socket before returning.
+    pub async fn close_with_timeout(&self, grace: Duration) {
+        if timeout(grace, self.close()).await.is_err() {
+            self.driver.abort();
+            self.close().await;
+        }
+    }
+
     /// Returns this PM session's latest lifecycle state.
+    /// Inspect the attempt and cause during retry. Log only a failure category
+    /// and attempt number because transport errors may carry diagnostic text.
     pub fn status(&self) -> ConnectionStatus {
         self.lifecycle.status.borrow().clone()
     }
     /// Requests shutdown and waits for the shared PM driver to stop.
     pub async fn close(&self) {
-        self.lifecycle.close().await;
+        self.lifecycle.stop.send_replace(true);
+        // Closed is visible before socket cleanup so consumers can drain errors.
+        // The PM driver owns the only status sender until cleanup finishes.
+        let mut status = self.lifecycle.status.clone();
+        while status.changed().await.is_ok() {}
     }
 
     async fn request(&self, request: PmRequest) -> Result<PmReply, ClientError> {
@@ -1708,19 +1745,28 @@ fn start_pm(
         operation_timeout: options.operation_timeout,
         message_style: options.message_style.clone(),
     });
-    let handle = PmHandle {
-        commands,
-        lifecycle,
-    };
-    tokio::spawn(run_pm(
+    let diagnostics = Arc::new(PmDiagnostics {
+        failure_family: OnceLock::new(),
+        generation: AtomicU64::new(1),
+    });
+    let driver = tokio::spawn(run_pm(
         inbox,
         receiver,
         events,
-        status,
+        PmDriverState {
+            status,
+            diagnostics: diagnostics.clone(),
+        },
         stop_receiver,
         factory,
         options,
     ));
+    let handle = PmHandle {
+        diagnostics,
+        driver: driver.abort_handle(),
+        commands,
+        lifecycle,
+    };
     PmInbox {
         handle,
         events: SessionEvents {
@@ -1730,15 +1776,47 @@ fn start_pm(
     }
 }
 
+struct PmDriverState {
+    status: watch::Sender<ConnectionStatus>,
+    diagnostics: Arc<PmDiagnostics>,
+}
+
+impl Drop for PmDriverState {
+    fn drop(&mut self) {
+        // Forced shutdown cancels the future before its normal cleanup path.
+        self.status.send_if_modified(|status| {
+            if matches!(status, ConnectionStatus::Closed { .. }) {
+                return false;
+            }
+            *status = ConnectionStatus::Closed { cause: None };
+            true
+        });
+    }
+}
+
+struct PmDiagnostics {
+    generation: AtomicU64,
+    failure_family: OnceLock<&'static str>,
+}
+
+fn pm_retry_delay(delay: Duration, sample: u8) -> Duration {
+    // Spread repeated retries over the last fifth of each backoff window.
+    delay - (delay / 5).saturating_mul(u32::from(sample)) / 255
+}
+
 async fn run_pm(
     mut inbox: protocol::PmInbox,
     mut commands: mpsc::Receiver<PmCommand>,
     events: mpsc::Sender<PmEvent>,
-    status: watch::Sender<ConnectionStatus>,
+    state: PmDriverState,
     mut stop: watch::Receiver<bool>,
     factory: Option<Arc<dyn PmConnector>>,
     options: SessionOptions,
 ) {
+    let PmDriverState {
+        status,
+        diagnostics,
+    } = &state;
     let mut queue: VecDeque<PendingPmRequest> = VecDeque::new();
     let mut active: HashMap<PmRequest, PendingPmRequest> = HashMap::new();
     let mut contact_list = PmContactList::default();
@@ -1757,14 +1835,9 @@ async fn run_pm(
             for pending in queue.drain(..) {
                 let _ = pending.response.send(Err(ClientError::Disconnected));
             }
-            status.send_replace(ConnectionStatus::Reconnecting {
-                attempt: 0,
-                cause: error.clone(),
-            });
-            while let Ok(command) = commands.try_recv() {
-                command.fail(ClientError::Disconnected);
+            if let Some(family) = inbox.failure_family {
+                let _ = diagnostics.failure_family.set(family);
             }
-            let _ = timeout(options.operation_timeout, inbox.socket.close()).await;
             let (Some(factory), Some(retry)) = (&factory, &options.reconnect) else {
                 terminal = Some(error);
                 break;
@@ -1773,11 +1846,29 @@ async fn run_pm(
                 terminal = Some(error);
                 break;
             }
+            status.send_replace(ConnectionStatus::Reconnecting {
+                attempt: 0,
+                cause: error.clone(),
+            });
+            while let Ok(command) = commands.try_recv() {
+                command.fail(ClientError::Disconnected);
+            }
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = events.closed() => break,
+                _ = timeout(options.operation_timeout, inbox.socket.close()) => {}
+            }
             let mut cause = error;
             let mut delay = retry.initial_delay;
-            let mut attempt = 0;
+            let mut attempt = 0u32;
             loop {
-                attempt += 1;
+                attempt = attempt.saturating_add(1);
+                let wait = if delay == retry.initial_delay {
+                    delay
+                } else {
+                    pm_retry_delay(delay, getrandom::u32().unwrap_or(255) as u8)
+                        .max(retry.initial_delay)
+                };
                 status.send_replace(ConnectionStatus::Reconnecting {
                     attempt,
                     cause: cause.clone(),
@@ -1786,7 +1877,7 @@ async fn run_pm(
                     biased;
                     _ = stop.changed() => break 'session,
                     _ = events.closed() => break 'session,
-                    _ = sleep(delay) => {},
+                    _ = sleep(wait) => {},
                 }
                 let result = tokio::select! {
                     biased;
@@ -1797,14 +1888,19 @@ async fn run_pm(
                 match result {
                     Ok(next) => {
                         inbox = next;
-                        if let Err(error) = publish(&events, PmEvent::Reconnected) {
-                            terminal = Some(error);
-                            break 'session;
-                        }
                         while let Ok(command) = commands.try_recv() {
                             command.fail(ClientError::Disconnected);
                         }
+                        let permit = match reserve_event(&events) {
+                            Ok(permit) => permit,
+                            Err(error) => {
+                                terminal = Some(error);
+                                break 'session;
+                            }
+                        };
+                        diagnostics.generation.fetch_add(1, Ordering::Release);
                         status.send_replace(ConnectionStatus::Connected);
+                        permit.send(PmEvent::Reconnected);
                         keepalive_at = Instant::now() + options.keepalive_interval;
                         break;
                     }
@@ -1866,7 +1962,18 @@ async fn run_pm(
             continue;
         }
         if now >= keepalive_at {
-            connection_error = inbox.send_keepalive().await.err();
+            let deadline = active
+                .values()
+                .map(|request| request.deadline)
+                .fold(Instant::now() + options.operation_timeout, Instant::min);
+            connection_error = tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                _ = events.closed() => break,
+                result = timeout_at(deadline, inbox.send_keepalive()) => {
+                    result.unwrap_or(Err(ClientError::Timeout)).err()
+                }
+            };
             keepalive_at = Instant::now() + options.keepalive_interval;
             if connection_error.is_some() {
                 continue;
@@ -1964,20 +2071,18 @@ async fn run_pm(
             Input::Event(Err(error)) => connection_error = Some(error),
         }
     }
+    let failure = terminal.clone().unwrap_or(ClientError::Closed);
+    status.send_replace(ConnectionStatus::Closed { cause: terminal });
+    commands.close();
     for (_, pending) in active {
-        let _ = pending
-            .response
-            .send(Err(terminal.clone().unwrap_or(ClientError::Closed)));
+        let _ = pending.response.send(Err(failure.clone()));
     }
     for pending in queue {
-        let _ = pending
-            .response
-            .send(Err(terminal.clone().unwrap_or(ClientError::Closed)));
+        let _ = pending.response.send(Err(failure.clone()));
     }
     while let Ok(command) = commands.try_recv() {
-        command.fail(terminal.clone().unwrap_or(ClientError::Closed));
+        command.fail(failure.clone());
     }
-    status.send_replace(ConnectionStatus::Closed { cause: terminal });
     let _ = timeout(options.operation_timeout, inbox.close()).await;
 }
 

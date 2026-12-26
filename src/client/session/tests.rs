@@ -4,6 +4,8 @@ use std::sync::Mutex;
 
 struct ScriptedConnection {
     incoming: mpsc::UnboundedReceiver<Result<String, ClientError>>,
+    stall_keepalive: bool,
+    stall_close: bool,
     outgoing: mpsc::UnboundedSender<String>,
     closed: Arc<AtomicBool>,
 }
@@ -17,6 +19,9 @@ struct Peer {
 #[async_trait]
 impl RoomConnection for ScriptedConnection {
     async fn send_text(&mut self, text: &str) -> Result<(), ClientError> {
+        if self.stall_keepalive && text == "\r\n" {
+            std::future::pending::<()>().await;
+        }
         self.outgoing
             .send(text.into())
             .map_err(|_| ClientError::Disconnected)
@@ -33,6 +38,9 @@ impl RoomConnection for ScriptedConnection {
             .map_err(|_| ClientError::Timeout)?
     }
     async fn close(&mut self) {
+        if self.stall_close {
+            std::future::pending::<()>().await;
+        }
         self.closed.store(true, Ordering::SeqCst);
     }
 }
@@ -45,6 +53,8 @@ impl Peer {
         (
             ScriptedConnection {
                 incoming,
+                stall_keepalive: false,
+                stall_close: false,
                 outgoing,
                 closed: closed.clone(),
             },
@@ -1048,4 +1058,249 @@ async fn pm_handles_preserve_caller_presentation_and_plain_sends_have_no_style()
     inbox.send_markup("alice", markup).await.unwrap();
     assert_eq!(peer.write().await, format!("msg:alice:{markup}\r\n"));
     inbox.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_silence_is_allowed_but_a_stuck_keepalive_has_a_deadline() {
+    let settings = SessionOptions {
+        keepalive_interval: Duration::from_secs(1),
+        ..options()
+    };
+    let (healthy, mut peer) = pm(settings.clone()).await;
+    let (mut socket, stalled) = Peer::pair();
+    socket.stall_keepalive = true;
+    stalled.emit("OK");
+    let mut inbox = PmInbox::login_over(socket, "test-token", settings)
+        .await
+        .unwrap();
+    settle().await;
+    for _ in 0..11 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(peer.write().await, "\r\n");
+    }
+    assert!(matches!(
+        inbox.read_event().await,
+        Err(ClientError::Timeout)
+    ));
+    assert_eq!(healthy.status(), ConnectionStatus::Connected);
+    healthy.close().await;
+}
+
+#[tokio::test]
+async fn pm_malformed_frames_fail_closed_without_exposing_content() {
+    for (frame, family) in [
+        ("msg:private", "message"),
+        ("connect:alice", "account_lookup"),
+        ("presence:alice", "presence"),
+        ("wl:alice", "contacts"),
+    ] {
+        let (mut inbox, mut peer) = pm(options()).await;
+        let handle = inbox.handle();
+        let request = tokio::spawn(async move { handle.lookup_account("alice").await });
+        peer.expect_prefix("connect:alice").await;
+        peer.emit(frame);
+        assert!(matches!(request.await.unwrap(), Err(ClientError::Protocol)));
+        assert!(matches!(
+            inbox.read_event().await,
+            Err(ClientError::Protocol)
+        ));
+        assert_eq!(inbox.handle().protocol_failure_family(), Some(family));
+        inbox.close().await;
+    }
+}
+
+#[tokio::test]
+async fn pm_overflow_drains_in_order_and_does_not_close_another_session() {
+    let (mut inbox, peer) = pm(SessionOptions {
+        event_capacity: 1,
+        ..options()
+    })
+    .await;
+    let (other, mut next) = pm(options()).await;
+    peer.emit("connect:alice:0:online");
+    peer.emit("connect:bob:0:online");
+    settle().await;
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::AccountLookup(_))
+    ));
+    assert!(matches!(
+        inbox.read_event().await,
+        Err(ClientError::EventBufferOverflow)
+    ));
+    assert_eq!(
+        inbox.status(),
+        ConnectionStatus::Closed {
+            cause: Some(ClientError::EventBufferOverflow)
+        }
+    );
+    other.handle().request_premium().await.unwrap();
+    assert_eq!(next.write().await, "getpremium\r\n");
+    other.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_retries_transport_failures_then_accepts_setup_and_never_replays_sends() {
+    let (socket, mut peer) = Peer::pair();
+    peer.emit("OK");
+    let first = protocol::PmInbox::open_over(socket, "token", "")
+        .await
+        .unwrap();
+    peer.expect_prefix("tlogin:").await;
+    let (failed, bad_peer) = Peer::pair();
+    bad_peer.disconnect();
+    let (again, bad_peer2) = Peer::pair();
+    bad_peer2.disconnect();
+    let (next, mut replacement) = Peer::pair();
+    replacement.emit("OK");
+    let factory = Arc::new(ReplacingPmConnection {
+        connections: Mutex::new([failed, again, next].into()),
+    });
+    let mut inbox = start_pm(first, Some(factory), SessionOptions::default());
+    inbox.send_message("alice", "once").await.unwrap();
+    peer.expect_prefix("msg:alice:").await;
+    peer.disconnect();
+    for attempt in 1..=3 {
+        settle().await;
+        assert!(matches!(inbox.status(), ConnectionStatus::Reconnecting {
+            attempt: observed, cause: ClientError::Disconnected
+        } if observed == attempt));
+        tokio::time::advance(Duration::from_secs(1 << attempt)).await;
+    }
+    assert!(matches!(inbox.read_event().await, Ok(PmEvent::Reconnected)));
+    assert_eq!(inbox.status(), ConnectionStatus::Connected);
+    assert_eq!(inbox.handle().connection_generation(), 2);
+    inbox.handle().request_premium().await.unwrap();
+    replacement.expect_prefix("tlogin:").await;
+    replacement.expect_prefix("getpremium").await;
+    let handle = inbox.handle();
+    let query = tokio::spawn(async move { handle.lookup_account("alice").await });
+    replacement.expect_prefix("connect:alice").await;
+    replacement.emit("connect:alice:0:online");
+    assert!(matches!(
+        query.await.unwrap(),
+        Ok(AccountLookup::Registered(_))
+    ));
+    inbox.close().await;
+}
+
+#[test]
+fn pm_retry_jitter_stays_within_the_backoff_window() {
+    let delay = Duration::from_secs(30);
+    assert_eq!(pm_retry_delay(delay, 0), delay);
+    assert_eq!(pm_retry_delay(delay, 255), Duration::from_secs(24));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_replacement_and_rejected_login_stop_retries_and_close_cancels_login() {
+    for (frame, expected) in [
+        ("kickingoff", ClientError::SessionReplaced),
+        ("DENIED", ClientError::LoginDenied),
+    ] {
+        let (socket, peer) = Peer::pair();
+        peer.emit("OK");
+        let first = protocol::PmInbox::open_over(socket, "token", "")
+            .await
+            .unwrap();
+        let factory = Arc::new(ReplacingPmConnection {
+            connections: Mutex::default(),
+        });
+        let mut inbox = start_pm(first, Some(factory), SessionOptions::default());
+        peer.emit(frame);
+        assert!(matches!(inbox.read_event().await, Err(error) if error == expected));
+        assert_eq!(
+            inbox.status(),
+            ConnectionStatus::Closed {
+                cause: Some(expected)
+            }
+        );
+    }
+    let (socket, peer) = Peer::pair();
+    peer.emit("OK");
+    let first = protocol::PmInbox::open_over(socket, "token", "")
+        .await
+        .unwrap();
+    let (next, rejected) = Peer::pair();
+    rejected.emit("DENIED");
+    let factory = Arc::new(ReplacingPmConnection {
+        connections: Mutex::new([next].into()),
+    });
+    let mut inbox = start_pm(first, Some(factory), SessionOptions::default());
+    peer.disconnect();
+    assert!(matches!(
+        inbox.read_event().await,
+        Err(ClientError::LoginDenied)
+    ));
+    inbox.close().await;
+
+    for during_login in [false, true] {
+        let (socket, peer) = Peer::pair();
+        peer.emit("OK");
+        let first = protocol::PmInbox::open_over(socket, "token", "")
+            .await
+            .unwrap();
+        let (next, mut silent) = Peer::pair();
+        let factory = Arc::new(ReplacingPmConnection {
+            connections: Mutex::new([next].into()),
+        });
+        let inbox = start_pm(first, Some(factory), SessionOptions::default());
+        peer.disconnect();
+        settle().await;
+        if during_login {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            silent.expect_prefix("tlogin:").await;
+        }
+        let start = Instant::now();
+        inbox.close().await;
+        assert_eq!(Instant::now(), start);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_shutdown_drops_a_stalled_socket_before_returning() {
+    let (mut socket, mut peer) = Peer::pair();
+    socket.stall_close = true;
+    peer.emit("OK");
+    let inbox = PmInbox::login_over(socket, "test-token", options())
+        .await
+        .unwrap();
+    peer.expect_prefix("tlogin:").await;
+    let start = Instant::now();
+    inbox
+        .handle()
+        .close_with_timeout(Duration::from_secs(1))
+        .await;
+    assert_eq!(Instant::now() - start, Duration::from_secs(1));
+    assert!(peer.frames.is_closed());
+    assert_eq!(inbox.status(), ConnectionStatus::Closed { cause: None });
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_initial_login_is_cancellable_and_retries_only_transport_failures() {
+    let (socket, mut peer) = Peer::pair();
+    peer.emit("OK");
+    let mut attempts = 0;
+    let mut next = Some(socket);
+    let inbox = connect_initial(
+        || {
+            attempts += 1;
+            let socket = (attempts == 3).then(|| next.take().unwrap());
+            async move {
+                protocol::PmInbox::open_over(socket.ok_or(ClientError::Io)?, "token", "").await
+            }
+        },
+        &SessionOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempts, 3);
+    peer.expect_prefix("tlogin:").await;
+    inbox.close().await;
+    let (socket, mut peer) = Peer::pair();
+    let login = PmInbox::login_over(socket, "test-token", options());
+    tokio::select! {
+        _ = peer.expect_prefix("tlogin:") => {},
+        _ = login => panic!("waiting for login reply"),
+    }
+    assert!(peer.frames.is_closed());
 }

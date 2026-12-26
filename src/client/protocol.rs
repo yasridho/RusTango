@@ -863,6 +863,7 @@ pub struct JoinedRoom {
 pub struct PmInbox {
     pub(super) socket: Box<dyn RoomConnection>,
     frame_events: VecDeque<PmEvent>,
+    pub(super) failure_family: Option<&'static str>,
 }
 
 impl PmInbox {
@@ -899,6 +900,7 @@ impl PmInbox {
         Ok(Self {
             socket: Box::new(socket),
             frame_events: VecDeque::new(),
+            failure_family: None,
         })
     }
 
@@ -1022,6 +1024,22 @@ impl PmInbox {
             None => self.socket.read_text().await?,
         };
         let frame = frame.trim_end_matches(['\r', '\n', '\0']);
+        let result = self.parse_event_frame(frame);
+        if matches!(result, Err(ClientError::Protocol)) {
+            // Never retain a peer-provided command name, handle or payload.
+            self.failure_family = Some(match command_name(frame) {
+                "msg" | "msgoff" => "message",
+                "connect" => "account_lookup",
+                "presence" => "presence",
+                "premium" => "premium",
+                "block_list" | "blocklist" | "unblocked" => "block_list",
+                _ => "contacts",
+            });
+        }
+        result
+    }
+
+    fn parse_event_frame(&mut self, frame: &str) -> Result<Option<PmEvent>, ClientError> {
         match command_name(frame) {
             "denied" | "DENIED" | "DENIED_RELAY" | "badlogin" | "badalias" => {
                 return Err(ClientError::LoginDenied)
@@ -1257,7 +1275,11 @@ fn parse_contact_last_active_at(value: &str) -> Result<Option<u64>, ClientError>
 fn parse_account_lookup(frame: &str) -> Result<Option<AccountLookup>, ClientError> {
     let fields: Vec<_> = frame.split(':').collect();
     let ["connect", account, value, state] = fields.as_slice() else {
-        return Ok(None);
+        return if command_name(frame) == "connect" {
+            Err(ClientError::Protocol)
+        } else {
+            Ok(None)
+        };
     };
     let account = crate::canonical_name(account).ok_or(ClientError::Protocol)?;
     let lookup = match *state {
