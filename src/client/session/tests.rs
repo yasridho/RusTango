@@ -1331,6 +1331,13 @@ async fn pm_new_chat_opens_tracks_refreshes_and_disconnects_without_stopping_the
         peer.write().await,
         "msg:bob:<m v=\"1\">[PM] From alice: Hello &amp; goodbye</m>\r\n"
     );
+    settle().await;
+    assert!(
+        peer.writes.try_recv().is_err(),
+        "keep reading the socket after msg"
+    );
+    assert!(!job.is_finished());
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(peer.write().await, "disconnect:bob\r\n");
     job.await.unwrap().unwrap();
     for _ in 0..3 {
@@ -1362,6 +1369,7 @@ async fn pm_recent_chat_needs_no_new_track_and_removal_makes_it_new_again() {
     assert_eq!(peer.write().await, "getblock\r\n");
     peer.emit("block_list:");
     peer.expect_prefix("msg:bob:").await;
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(peer.write().await, "disconnect:bob\r\n");
     first.await.unwrap().unwrap();
     let handle = inbox.handle();
@@ -1509,8 +1517,8 @@ async fn room_login_and_pm_reconnect_share_the_server_session_field() {
     assert_eq!(session.current(), "456");
     assert!(handle.login_included_session_id());
     handle.initialize_lists().await.unwrap();
-    assert_eq!(peer.write().await, "settings\r\n");
     assert_eq!(peer.write().await, "wl\r\n");
+    assert_eq!(peer.write().await, "settings\r\n");
     peer.emit("seller_name:user:9876543210123456");
     peer.emit("seller_name:somebodyelse:555");
     peer.emit("seller_name:user:bad\r\nmsg");
@@ -1543,4 +1551,44 @@ async fn pm_standalone_login_omits_empty_session_id_and_waits_for_ok() {
     let inbox = login.await.unwrap().unwrap();
     assert!(!inbox.handle().login_included_session_id());
     inbox.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_warning_after_msg_prevents_a_false_submission_and_keeps_reading() {
+    for (frame, reason) in [
+        ("toofast", DeliveryRejection::TooFast),
+        ("show_fw:1", DeliveryRejection::FloodWarning),
+        ("show_offline_limit", DeliveryRejection::OfflineMessageLimit),
+    ] {
+        let (mut inbox, mut peer) = pm(options()).await;
+        peer.emit("msg:bob:0:0:0:0:previous");
+        inbox.read_event().await.unwrap();
+        let handle = inbox.handle();
+        let job = tokio::spawn(async move { handle.send_chat_message("bob", "only once").await });
+        peer.expect_prefix("connect:bob").await;
+        peer.emit("connect:bob:0:online");
+        peer.expect_prefix("getblock").await;
+        peer.emit("block_list:");
+        peer.expect_prefix("msg:bob:").await;
+        tokio::time::advance(Duration::from_millis(350)).await;
+        peer.emit("idleupdate:alice:0");
+        settle().await;
+        assert!(peer.writes.try_recv().is_err());
+        assert!(!job.is_finished());
+        peer.emit(frame);
+        assert_eq!(peer.write().await, "disconnect:bob\r\n");
+        assert_eq!(
+            job.await.unwrap(),
+            Err(ClientError::DeliveryRejected(reason))
+        );
+        for _ in 0..3 {
+            inbox.read_event().await.unwrap();
+        }
+        assert!(
+            matches!(inbox.read_event().await, Ok(PmEvent::SendWarning(value)) if value == reason)
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(peer.writes.try_recv().is_err());
+        inbox.close().await;
+    }
 }

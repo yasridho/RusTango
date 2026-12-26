@@ -1683,7 +1683,9 @@ impl PmHandle {
 
     /// Opens a chat using Chatango's conversation setup, writes one escaped
     /// message, then removes the conversation from this socket's recent list.
-    /// The submission confirms only the local write. No friend is added.
+    /// The driver keeps reading for up to one second after writing. A socket
+    /// warning during this window fails the relay and remains an event. These
+    /// notices have no message ID. Silence confirms only a local write.
     pub async fn send_chat_message(
         &self,
         account: &str,
@@ -2073,6 +2075,10 @@ async fn run_pm(
         let now = Instant::now();
         queue.retain(|pending| !pending.response.is_closed());
         if let Some(opening) = chats.opening.as_ref() {
+            if opening.close_at.is_some_and(|time| time <= now) {
+                connection_error = chats.finish_written(&mut inbox, Ok(())).await.err();
+                continue;
+            }
             if opening.pending.deadline <= now {
                 connection_error = Some(ClientError::Timeout);
                 continue;
@@ -2166,7 +2172,12 @@ async fn run_pm(
             .values()
             .map(|pending| pending.deadline)
             .chain(queue.iter().map(|pending| pending.deadline))
-            .chain(chats.opening.as_ref().map(|chat| chat.pending.deadline))
+            .chain(
+                chats
+                    .opening
+                    .as_ref()
+                    .map(|chat| chat.close_at.unwrap_or(chat.pending.deadline)),
+            )
             .chain(idle_at)
             .fold(keepalive_at, Instant::min);
         enum Input {
@@ -2209,8 +2220,8 @@ async fn run_pm(
                 let result = timeout_at(deadline, async {
                     match action {
                         PmAction::InitializeLists => {
-                            inbox.request_settings().await?;
-                            inbox.request_contacts().await
+                            inbox.request_contacts().await?;
+                            inbox.request_settings().await
                         }
                         PmAction::AutoIdle => {
                             chats.enable();
@@ -2290,6 +2301,10 @@ async fn run_pm(
             }
             Input::Event(Err(ClientError::Timeout)) => {}
             Input::Event(Err(ClientError::DeliveryRejected(reason))) => {
+                connection_error = chats
+                    .finish_written(&mut inbox, Err(ClientError::DeliveryRejected(reason)))
+                    .await
+                    .err();
                 if let Err(error) = publish(&events, PmEvent::SendWarning(reason)) {
                     terminal = Some(error);
                     break;

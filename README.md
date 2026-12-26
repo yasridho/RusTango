@@ -151,13 +151,17 @@ async fn use_pm(account: &str, password: &str, recipient: &str) -> Result<(), Cl
 }
 ```
 
-`PmSubmission` means the socket write succeeded. Chatango supplies no positive
-PM delivery receipt. The library does not invent a receipt or wait through an
-artificial refusal window. Server notices remain `PmEvent::SendWarning` events;
-they are not treated as a receipt for a particular PM.
+`PmSubmission` confirms a local socket write. Chatango provides no positive
+PM delivery receipt. Server notices are available as `PmEvent::SendWarning`.
 
 Use `send_chat_message` to open a conversation, track a new recipient, check the
 block list, submit one escaped message and send `disconnect` for that account.
+`send_chat_message` keeps reading the socket for up to one second after writing.
+A send warning during that interval returns `ClientError::DeliveryRejected` and
+remains available as an event. Warnings apply to the socket and carry no
+message ID. Avoid mixing raw sends with conversation sends on that socket
+when interpreting warnings.
+
 Use `lookup_and_disconnect` for a one-shot account check. Both release the
 conversation on the shared socket. `send_message` writes directly for callers
 that manage their own conversation setup.

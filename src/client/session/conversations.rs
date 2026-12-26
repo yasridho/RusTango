@@ -20,6 +20,8 @@ pub(super) struct OpeningChat {
     pub(super) pending: PendingPmRequest,
     awaiting_track: bool,
     blocked: Option<bool>,
+    // After msg is on the wire we can receive a negative notice, never an ACK.
+    pub(super) close_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -86,7 +88,12 @@ impl ConversationState {
 
     pub(super) fn reset(&mut self, error: &ClientError) {
         if let Some(chat) = self.opening.take() {
-            let _ = chat.pending.response.send(Err(error.clone()));
+            let failure = if chat.close_at.is_some() {
+                ClientError::DeliveryUnknown
+            } else {
+                error.clone()
+            };
+            let _ = chat.pending.response.send(Err(failure));
         }
         self.recent.clear();
         self.set_idle(false);
@@ -142,6 +149,7 @@ impl ConversationState {
             pending,
             awaiting_track,
             blocked: None,
+            close_at: None,
         });
         timeout_at(deadline, async {
             if awaiting_track {
@@ -175,7 +183,7 @@ impl ConversationState {
                 self.recent.push_back(peer.clone());
             }
         }
-        if let Some(chat) = self.opening.as_mut() {
+        if let Some(chat) = self.opening.as_mut().filter(|chat| chat.close_at.is_none()) {
             match event {
                 PmEvent::Tracked(lookup)
                     if chat.awaiting_track && chat.account == lookup.account() =>
@@ -200,9 +208,9 @@ impl ConversationState {
     }
 
     pub(super) fn ready(&self) -> bool {
-        self.opening
-            .as_ref()
-            .is_some_and(|chat| !chat.awaiting_track && chat.blocked.is_some())
+        self.opening.as_ref().is_some_and(|chat| {
+            chat.close_at.is_none() && !chat.awaiting_track && chat.blocked.is_some()
+        })
     }
 
     pub(super) async fn submit(
@@ -212,8 +220,8 @@ impl ConversationState {
         let Some(chat) = self.opening.take() else {
             return Ok(());
         };
-        let pending = chat.pending;
-        let Some(PmJob::Send(text)) = pending.job else {
+        let pending = &chat.pending;
+        let Some(PmJob::Send(text)) = &pending.job else {
             return Err(ClientError::Protocol);
         };
         let cancelled = pending.response.is_closed();
@@ -222,10 +230,44 @@ impl ConversationState {
         } else if chat.blocked != Some(false) {
             Err(ClientError::DeliveryDenied)
         } else {
-            timeout_at(pending.deadline, inbox.send_message(&chat.account, &text))
+            timeout_at(pending.deadline, inbox.send_message(&chat.account, text))
                 .await
                 .unwrap_or(Err(ClientError::Timeout))
         };
+        if result.is_ok() {
+            // The web client's send handler leaves the conversation open.
+            // Poll the socket normally before performing the bot's own cleanup.
+            let now = Instant::now();
+            let wait =
+                Duration::from_secs(1).min(pending.deadline.saturating_duration_since(now) / 2);
+            self.opening = Some(OpeningChat {
+                close_at: Some(now + wait),
+                ..chat
+            });
+            return Ok(());
+        }
+        self.finish(inbox, chat, result).await
+    }
+
+    pub(super) async fn finish_written(
+        &mut self,
+        inbox: &mut protocol::PmInbox,
+        result: Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        if let Some(chat) = self.opening.take_if(|chat| chat.close_at.is_some()) {
+            return self.finish(inbox, chat, result).await;
+        }
+        Ok(())
+    }
+
+    async fn finish(
+        &mut self,
+        inbox: &mut protocol::PmInbox,
+        chat: OpeningChat,
+        result: Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        let pending = chat.pending;
+        let cancelled = pending.response.is_closed();
         // A cleanup failure can require a new socket, but a successful write
         // is never replayed or converted into a retryable send.
         let write_error = result
