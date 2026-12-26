@@ -140,7 +140,7 @@ async fn use_pm(account: &str, password: &str, recipient: &str) -> Result<(), Cl
         }
     });
 
-    let result = pm.send_message(recipient, "Hello").await;
+    let result = pm.send_chat_message(recipient, "Hello").await;
     pm.close().await;
     let _ = reader.await;
     let _submission = result?;
@@ -152,6 +152,16 @@ async fn use_pm(account: &str, password: &str, recipient: &str) -> Result<(), Cl
 PM delivery receipt. The library does not invent a receipt or wait through an
 artificial refusal window. Server notices remain `PmEvent::SendWarning` events;
 they are not treated as a receipt for a particular PM.
+
+Use `send_chat_message` to open a conversation, track a new recipient, check the
+block list, submit one escaped message and send `disconnect` for that account.
+Use `lookup_and_disconnect` for a one-shot account check. Both release the
+conversation on the shared socket. `send_message` writes directly for callers
+that manage their own conversation setup.
+
+`enable_idle_reporting` starts a 60-second inactivity timer. The session sends
+`idle:0` once when the timer expires and `idle:1` on renewed activity.
+`IdleUpdate` describes a peer and leaves the local timer alone.
 
 `get_presence`, `lookup_account`, `add_contact`, and
 `remove_contact` wait for their matching replies without taking over the event

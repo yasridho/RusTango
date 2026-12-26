@@ -200,7 +200,7 @@ pub(super) fn message_background_image_url(account: &str) -> String {
     )
 }
 
-pub(super) fn normalized_handle(value: &str) -> Result<String, ClientError> {
+pub(in crate::client) fn normalized_handle(value: &str) -> Result<String, ClientError> {
     let normalized = value.trim().to_lowercase();
     if normalized.is_empty()
         || !normalized

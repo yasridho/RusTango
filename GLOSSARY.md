@@ -18,6 +18,9 @@ _Avoid_: Client, when referring specifically to one room connection.
 An **Account**'s connection to Chatango private messaging, distinct from its **Room Sessions**.
 _Avoid_: Room, when referring to private messaging.
 
+**PM Conversation**:
+A chat with one recipient inside a **PM Session**. Disconnecting a conversation releases that recipient while the **PM Session** continues.
+
 **PM Reconnection**:
 Restoration of the same **PM Session** after a temporary interruption. Rejected credentials or a competing login end the **PM Session**.
 

@@ -1304,3 +1304,180 @@ async fn pm_initial_login_is_cancellable_and_retries_only_transport_failures() {
     }
     assert!(peer.frames.is_closed());
 }
+
+#[tokio::test(start_paused = true)]
+async fn pm_new_chat_opens_tracks_refreshes_and_disconnects_without_stopping_the_socket() {
+    let (mut inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    let job = tokio::spawn(async move {
+        handle
+            .send_chat_message("BoB", "[PM] From alice: Hello & goodbye")
+            .await
+    });
+    assert_eq!(peer.write().await, "connect:bob\r\n");
+    peer.emit("connect:someoneelse:0:online");
+    settle().await;
+    assert!(peer.writes.try_recv().is_err());
+    peer.emit("connect:bob:0:online");
+    assert_eq!(peer.write().await, "track:bob\r\n");
+    assert_eq!(peer.write().await, "getblock\r\n");
+    peer.emit("track:bob:0:online");
+    assert_eq!(peer.write().await, "getblock\r\n");
+    peer.emit("idleupdate:bob:0");
+    settle().await;
+    assert!(peer.writes.try_recv().is_err());
+    peer.emit("block_list:");
+    assert_eq!(
+        peer.write().await,
+        "msg:bob:<m v=\"1\">[PM] From alice: Hello &amp; goodbye</m>\r\n"
+    );
+    assert_eq!(peer.write().await, "disconnect:bob\r\n");
+    job.await.unwrap().unwrap();
+    for _ in 0..3 {
+        inbox.read_event().await.unwrap();
+    }
+    assert!(
+        matches!(inbox.read_event().await, Ok(PmEvent::IdleUpdate { account, active: false }) if account == "bob")
+    );
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::BlockList(_))
+    ));
+    assert_eq!(inbox.status(), ConnectionStatus::Connected);
+    assert!(!peer.closed.load(Ordering::SeqCst));
+    inbox.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_recent_chat_needs_no_new_track_and_removal_makes_it_new_again() {
+    let (mut inbox, mut peer) = pm(options()).await;
+    peer.emit("msg:bob:0:0:0:0:previous");
+    assert!(matches!(inbox.read_event().await, Ok(PmEvent::Message(_))));
+    peer.emit("wlonline:bob:1700000000.55");
+    peer.emit("status:bob:1700000000.55:online:");
+    let handle = inbox.handle();
+    let first = tokio::spawn(async move { handle.send_chat_message("bob", "reply").await });
+    peer.expect_prefix("connect:bob").await;
+    peer.emit("connect:bob:0:online");
+    assert_eq!(peer.write().await, "getblock\r\n");
+    peer.emit("block_list:");
+    peer.expect_prefix("msg:bob:").await;
+    assert_eq!(peer.write().await, "disconnect:bob\r\n");
+    first.await.unwrap().unwrap();
+    let handle = inbox.handle();
+    let next = tokio::spawn(async move { handle.send_chat_message("bob", "again").await });
+    peer.expect_prefix("connect:bob").await;
+    peer.emit("connect:bob:0:offline");
+    peer.expect_prefix("track:bob").await;
+    peer.expect_prefix("getblock").await;
+    peer.emit("track:bob:0:offline");
+    peer.expect_prefix("getblock").await;
+    peer.emit("block_list:bob");
+    peer.expect_prefix("disconnect:bob").await;
+    assert!(matches!(
+        next.await.unwrap(),
+        Err(ClientError::DeliveryDenied)
+    ));
+    assert!(peer.writes.try_recv().is_err());
+    inbox.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_chat_cancellation_and_same_account_lookup_cleanup_do_not_send_or_replay() {
+    let (inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    let draft = tokio::spawn(async move { handle.send_chat_message("bob", "cancelled").await });
+    peer.expect_prefix("connect:bob").await;
+    peer.emit("connect:bob:0:online");
+    peer.expect_prefix("track:bob").await;
+    peer.expect_prefix("getblock").await;
+    let handle = inbox.handle();
+    let query = tokio::spawn(async move { handle.lookup_and_disconnect("bob").await });
+    settle().await;
+    assert!(peer.writes.try_recv().is_err());
+    draft.abort();
+    assert!(draft.await.unwrap_err().is_cancelled());
+    peer.emit("track:bob:0:online");
+    peer.expect_prefix("getblock").await;
+    peer.emit("block_list:");
+    peer.expect_prefix("disconnect:bob").await;
+    peer.expect_prefix("connect:bob").await;
+    peer.emit("connect:bob:0:online");
+    peer.expect_prefix("disconnect:bob").await;
+    assert!(matches!(
+        query.await.unwrap(),
+        Ok(AccountLookup::Registered(_))
+    ));
+    assert!(peer.writes.try_recv().is_err());
+    inbox.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_idle_is_account_wide_resets_on_activity_and_ignores_remote_idle_notices() {
+    let (mut inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    handle.enable_idle_reporting().await.unwrap();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    peer.emit("msg:alice:0:0:0:0:hi");
+    assert!(matches!(inbox.read_event().await, Ok(PmEvent::Message(_))));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert!(peer.writes.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert_eq!(peer.write().await, "\r\n");
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert_eq!(peer.write().await, "idle:0\r\n");
+    peer.emit("idleupdate:alice:1");
+    assert!(matches!(
+        inbox.read_event().await,
+        Ok(PmEvent::IdleUpdate { active: true, .. })
+    ));
+    assert!(peer.writes.try_recv().is_err());
+    let query = tokio::spawn(async move { handle.lookup_and_disconnect("alice").await });
+    assert_eq!(peer.write().await, "idle:1\r\n");
+    peer.expect_prefix("connect:alice").await;
+    peer.emit("connect:alice:0:online");
+    assert_eq!(peer.write().await, "disconnect:alice\r\n");
+    query.await.unwrap().unwrap();
+    assert_eq!(inbox.status(), ConnectionStatus::Connected);
+    inbox.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_stalled_conversation_cleanup_precedes_socket_replacement() {
+    let (inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    let job = tokio::spawn(async move { handle.send_chat_message("bob", "expired").await });
+    peer.expect_prefix("connect:bob").await;
+    peer.emit("connect:bob:0:online");
+    peer.expect_prefix("track:bob").await;
+    peer.expect_prefix("getblock").await;
+    tokio::time::advance(options().operation_timeout).await;
+    assert_eq!(peer.write().await, "disconnect:bob\r\n");
+    assert_eq!(job.await.unwrap(), Err(ClientError::Timeout));
+    assert!(peer.writes.try_recv().is_err());
+    inbox.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pm_unavailable_recipient_releases_setup_without_sending() {
+    let (inbox, mut peer) = pm(options()).await;
+    let handle = inbox.handle();
+    let send = tokio::spawn(async move { handle.send_chat_message("bob", "draft").await });
+    peer.expect_prefix("connect:bob").await;
+    peer.emit("connect:bob:0:nouser");
+    assert_eq!(peer.write().await, "disconnect:bob\r\n");
+    assert_eq!(send.await.unwrap(), Err(ClientError::DeliveryDenied));
+    let handle = inbox.handle();
+    let send = tokio::spawn(async move { handle.send_chat_message("alice", "draft").await });
+    peer.expect_prefix("connect:alice").await;
+    peer.emit("connect:alice:0:app");
+    peer.expect_prefix("track:alice").await;
+    peer.expect_prefix("getblock").await;
+    peer.emit("track:alice:None:invalid");
+    peer.expect_prefix("getblock").await;
+    peer.expect_prefix("disconnect:alice").await;
+    assert_eq!(send.await.unwrap(), Err(ClientError::DeliveryDenied));
+    assert_eq!(inbox.status(), ConnectionStatus::Connected);
+    inbox.close().await;
+}

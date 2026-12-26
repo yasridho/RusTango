@@ -23,6 +23,7 @@ pub use chatango_xml::{
 pub use message_style::MessageStyle;
 pub use moderator::{ModeratorOperation, ModeratorPermission, ModeratorPermissions, RoomModerator};
 pub use premium::{PremiumInfo, PremiumStatus};
+pub(super) use resources::normalized_handle;
 pub use resources::{
     profile_resources, recording_url, uploaded_image_urls, ProfileResources, UploadedImageUrls,
 };
@@ -308,6 +309,8 @@ pub enum PmEvent {
     IdleUpdate { account: String, active: bool },
     /// Server reply to removing an account from the friend list.
     ContactRemoved { account: String },
+    /// A recent conversation's tracking update, independent of contact membership.
+    Tracked(AccountLookup),
     /// The authenticated account's current PM block list.
     BlockList(Vec<String>),
     /// Acknowledgement that the authenticated account unblocked this user.
@@ -946,7 +949,7 @@ impl PmInbox {
         self.socket
             .send_text(&format!("wladd:{account}\r\n"))
             .await?;
-        self.socket.send_text(&format!("track:{account}\r\n")).await
+        self.track_chat(&account).await
     }
 
     pub(super) async fn request_remove_contact(
@@ -959,6 +962,26 @@ impl PmInbox {
         self.socket
             .send_text(&format!("wldelete:{}\r\n", account.to_lowercase()))
             .await
+    }
+
+    pub(super) async fn set_idle(&mut self, idle: bool) -> Result<(), ClientError> {
+        self.socket
+            .send_text(if idle { "idle:0\r\n" } else { "idle:1\r\n" })
+            .await
+    }
+
+    pub(super) async fn disconnect_chat(&mut self, account: &str) -> Result<(), ClientError> {
+        let account = resources::normalized_handle(account)?;
+        self.socket
+            .send_text(&format!("disconnect:{account}\r\n"))
+            .await
+    }
+
+    pub(super) async fn track_chat(&mut self, account: &str) -> Result<(), ClientError> {
+        if invalid_credential_field(account) {
+            return Err(ClientError::InvalidCredentials);
+        }
+        self.socket.send_text(&format!("track:{account}\r\n")).await
     }
 
     pub(super) async fn request_block_list(&mut self) -> Result<(), ClientError> {
@@ -1030,7 +1053,7 @@ impl PmInbox {
             self.failure_family = Some(match command_name(frame) {
                 "msg" | "msgoff" => "message",
                 "connect" => "account_lookup",
-                "presence" => "presence",
+                "presence" | "track" => "presence",
                 "premium" => "premium",
                 "block_list" | "blocklist" | "unblocked" => "block_list",
                 _ => "contacts",
@@ -1078,7 +1101,11 @@ impl PmInbox {
             return Ok(Some(PmEvent::Message(event)));
         }
         if let Some(lookup) = parse_account_lookup(frame)? {
-            return Ok(Some(PmEvent::AccountLookup(lookup)));
+            return Ok(Some(if command_name(frame) == "track" {
+                PmEvent::Tracked(lookup)
+            } else {
+                PmEvent::AccountLookup(lookup)
+            }));
         }
         if command_name(frame) == "presence" {
             self.frame_events.extend(
@@ -1268,14 +1295,23 @@ fn parse_contact_last_active_at(value: &str) -> Result<Option<u64>, ClientError>
     if value == "None" {
         Ok(None)
     } else {
-        value.parse().map(Some).map_err(|_| ClientError::Protocol)
+        // Live status updates include fractional Unix seconds.
+        let seconds = match value.split_once('.') {
+            Some((seconds, fraction))
+                if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                seconds
+            }
+            _ => value,
+        };
+        seconds.parse().map(Some).map_err(|_| ClientError::Protocol)
     }
 }
 
 fn parse_account_lookup(frame: &str) -> Result<Option<AccountLookup>, ClientError> {
     let fields: Vec<_> = frame.split(':').collect();
-    let ["connect", account, value, state] = fields.as_slice() else {
-        return if command_name(frame) == "connect" {
+    let ["connect" | "track", account, value, state] = fields.as_slice() else {
+        return if matches!(command_name(frame), "connect" | "track") {
             Err(ClientError::Protocol)
         } else {
             Ok(None)
@@ -3274,13 +3310,25 @@ mod tests {
             };
             assert_eq!(contact.last_active_at, None);
         }
-        for value in ["", "invalid", "-1", "1.5", "18446744073709551616"] {
+        for value in [
+            "",
+            "invalid",
+            "-1",
+            "1.",
+            ".5",
+            "1.5.2",
+            "18446744073709551616",
+        ] {
             assert_eq!(
                 parse_contact_last_active_at(value),
                 Err(ClientError::Protocol)
             );
         }
         assert_eq!(parse_contact_last_active_at("0"), Ok(Some(0)));
+        assert_eq!(
+            parse_contact_last_active_at("1798253854.55"),
+            Ok(Some(1798253854))
+        );
     }
 
     #[test]

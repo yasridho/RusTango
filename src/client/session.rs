@@ -1383,6 +1383,7 @@ enum PmRequest {
 }
 
 enum PmReply {
+    Submitted,
     Lookup(AccountLookup),
     Presence(Presence),
     Contacts(Vec<PmContact>),
@@ -1426,6 +1427,7 @@ impl PmRequest {
 }
 
 struct PendingPmRequest {
+    job: Option<PmJob>,
     request: PmRequest,
     deadline: Instant,
     response: oneshot::Sender<Result<PmReply, ClientError>>,
@@ -1493,6 +1495,9 @@ impl PmContactList {
 }
 
 enum PmAction {
+    AutoIdle,
+    Idle(bool),
+    Disconnect(String),
     Send(String, String),
     SendMarkup(String, String),
     BlockList,
@@ -1563,12 +1568,21 @@ impl PmHandle {
     }
 
     async fn request(&self, request: PmRequest) -> Result<PmReply, ClientError> {
+        self.request_with_job(request, None).await
+    }
+
+    async fn request_with_job(
+        &self,
+        request: PmRequest,
+        job: Option<PmJob>,
+    ) -> Result<PmReply, ClientError> {
         self.lifecycle.check_connected()?;
         let deadline = Instant::now() + self.lifecycle.operation_timeout;
         let (response, receiver) = oneshot::channel();
         timeout_at(
             deadline,
             self.commands.send(PmCommand::Request(PendingPmRequest {
+                job,
                 request,
                 deadline,
                 response,
@@ -1596,6 +1610,59 @@ impl PmHandle {
         .map_err(|_| ClientError::Timeout)?
         .map_err(|_| ClientError::Closed)?;
         receiver.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Opens a chat using Chatango's conversation setup, writes one escaped
+    /// message, then removes the conversation from this socket's recent list.
+    /// The submission confirms only the local write. No friend is added.
+    pub async fn send_chat_message(
+        &self,
+        account: &str,
+        message: &str,
+    ) -> Result<PmSubmission, ClientError> {
+        let account = protocol::normalized_handle(account)?;
+        if message.is_empty() {
+            return Err(ClientError::Protocol);
+        }
+        match self
+            .request_with_job(
+                PmRequest::Lookup(account),
+                Some(PmJob::Send(message.into())),
+            )
+            .await?
+        {
+            PmReply::Submitted => Ok(PmSubmission),
+            _ => Err(ClientError::Protocol),
+        }
+    }
+
+    /// Looks up an account, then releases its conversation on the same socket.
+    pub async fn lookup_and_disconnect(&self, account: &str) -> Result<AccountLookup, ClientError> {
+        let account = protocol::normalized_handle(account)?;
+        match self
+            .request_with_job(PmRequest::Lookup(account), Some(PmJob::Lookup))
+            .await?
+        {
+            PmReply::Lookup(value) => Ok(value),
+            _ => Err(ClientError::Protocol),
+        }
+    }
+
+    /// Marks the authenticated account idle (true) or active (false).
+    pub async fn set_idle(&self, idle: bool) -> Result<(), ClientError> {
+        self.execute(PmAction::Idle(idle)).await
+    }
+
+    /// Enables Chatango's 60-second inactivity timer for this session. Incoming
+    /// live messages, account queries and sends wake the account while connected.
+    pub async fn enable_idle_reporting(&self) -> Result<(), ClientError> {
+        self.execute(PmAction::AutoIdle).await
+    }
+
+    /// Removes a recent-chat subscription without closing the PM socket.
+    pub async fn disconnect_chat(&self, account: &str) -> Result<(), ClientError> {
+        self.execute(PmAction::Disconnect(protocol::normalized_handle(account)?))
+            .await
     }
 
     /// Writes escaped plain text and returns [`PmSubmission`] after write completion.
@@ -1804,6 +1871,9 @@ fn pm_retry_delay(delay: Duration, sample: u8) -> Duration {
     delay - (delay / 5).saturating_mul(u32::from(sample)) / 255
 }
 
+mod conversations;
+use conversations::{ConversationState, PmJob};
+
 async fn run_pm(
     mut inbox: protocol::PmInbox,
     mut commands: mpsc::Receiver<PmCommand>,
@@ -1820,6 +1890,7 @@ async fn run_pm(
     let mut queue: VecDeque<PendingPmRequest> = VecDeque::new();
     let mut active: HashMap<PmRequest, PendingPmRequest> = HashMap::new();
     let mut contact_list = PmContactList::default();
+    let mut chats = ConversationState::default();
     let mut keepalive_at = Instant::now() + options.keepalive_interval;
     let mut terminal = None;
     let mut connection_error: Option<ClientError> = None;
@@ -1829,6 +1900,12 @@ async fn run_pm(
         }
         if let Some(error) = connection_error.take() {
             contact_list = PmContactList::default();
+            if error == ClientError::Timeout {
+                chats
+                    .release_jobs(&mut inbox, &active, options.operation_timeout)
+                    .await;
+            }
+            chats.reset(&error);
             for (_, pending) in active.drain() {
                 let _ = pending.response.send(Err(error.clone()));
             }
@@ -1915,6 +1992,12 @@ async fn run_pm(
         }
         let now = Instant::now();
         queue.retain(|pending| !pending.response.is_closed());
+        if let Some(opening) = chats.opening.as_ref() {
+            if opening.pending.deadline <= now {
+                connection_error = Some(ClientError::Timeout);
+                continue;
+            }
+        }
         if active.values().any(|pending| pending.deadline <= now) {
             // Without wire request IDs, an old reply must not satisfy a later
             // request for the same account/family. Replace the connection first.
@@ -1933,13 +2016,24 @@ async fn run_pm(
                     continue;
                 }
             }
-            if active.contains_key(&pending.request) {
+            if active.contains_key(&pending.request)
+                || chats.busy(&pending)
+                || pending.is_relay() && active.values().any(PendingPmRequest::is_relay)
+            {
                 waiting.push_back(pending);
             } else {
-                let result = timeout_at(pending.deadline, pending.request.write(&mut inbox))
-                    .await
-                    .map_err(|_| ClientError::Timeout)
-                    .and_then(|value| value);
+                let result = timeout_at(pending.deadline, async {
+                    if matches!(
+                        pending.request,
+                        PmRequest::Lookup(_) | PmRequest::Presence(_)
+                    ) {
+                        chats.activity(&mut inbox).await?;
+                    }
+                    pending.request.write(&mut inbox).await
+                })
+                .await
+                .map_err(|_| ClientError::Timeout)
+                .and_then(|value| value);
                 match result {
                     Ok(()) => {
                         active.insert(pending.request.clone(), pending);
@@ -1959,6 +2053,15 @@ async fn run_pm(
         waiting.append(&mut queue);
         queue = waiting;
         if connection_error.is_some() {
+            continue;
+        }
+        let idle_at = chats.next_idle(active.values().any(|request| request.job.is_some()));
+        if idle_at.is_some_and(|time| time <= now) {
+            connection_error = timeout(options.operation_timeout, inbox.set_idle(true))
+                .await
+                .unwrap_or(Err(ClientError::Timeout))
+                .err();
+            chats.set_idle(true);
             continue;
         }
         if now >= keepalive_at {
@@ -1983,6 +2086,8 @@ async fn run_pm(
             .values()
             .map(|pending| pending.deadline)
             .chain(queue.iter().map(|pending| pending.deadline))
+            .chain(chats.opening.as_ref().map(|chat| chat.pending.deadline))
+            .chain(idle_at)
             .fold(keepalive_at, Instant::min);
         enum Input {
             Stop,
@@ -2001,7 +2106,9 @@ async fn run_pm(
             Input::Stop | Input::Command(None) => break,
             Input::Tick => {}
             Input::Command(Some(PmCommand::Request(pending))) => {
-                if queue.len() + active.len() >= options.command_capacity {
+                if queue.len() + active.len() + usize::from(chats.opening.is_some())
+                    >= options.command_capacity
+                {
                     let _ = pending.response.send(Err(ClientError::QueueFull));
                 } else {
                     queue.push_back(pending);
@@ -2021,10 +2128,29 @@ async fn run_pm(
                 }
                 let result = timeout_at(deadline, async {
                     match action {
+                        PmAction::AutoIdle => {
+                            chats.enable();
+                            Ok(())
+                        }
+                        PmAction::Idle(idle) => {
+                            inbox.set_idle(idle).await?;
+                            chats.set_idle(idle);
+                            Ok(())
+                        }
+                        PmAction::Disconnect(account) => {
+                            if active.contains_key(&PmRequest::Lookup(account.clone()))
+                                || chats.owns(&account)
+                            {
+                                return Err(ClientError::QueueFull);
+                            }
+                            chats.disconnect(&mut inbox, &account).await
+                        }
                         PmAction::Send(account, message) => {
+                            chats.activity(&mut inbox).await?;
                             inbox.send_message(&account, &message).await
                         }
                         PmAction::SendMarkup(account, markup) => {
+                            chats.activity(&mut inbox).await?;
                             inbox.send_markup(&account, &markup).await
                         }
                         PmAction::BlockList => inbox.request_block_list().await,
@@ -2050,6 +2176,12 @@ async fn run_pm(
                 contact_list.observe(&event);
                 let reply = PmRequest::reply(&event)
                     .and_then(|(key, value)| active.remove(&key).map(|pending| (pending, value)));
+                let result = timeout(
+                    options.operation_timeout,
+                    chats.observe(&event, &mut inbox, options.event_capacity),
+                )
+                .await
+                .unwrap_or(Err(ClientError::Timeout));
                 if let Err(error) = publish(&events, event) {
                     if let Some((pending, _)) = reply {
                         let _ = pending.response.send(Err(error.clone()));
@@ -2057,8 +2189,19 @@ async fn run_pm(
                     terminal = Some(error);
                     break;
                 }
+                if let Err(error) = result {
+                    connection_error = Some(error);
+                    continue;
+                }
                 if let Some((pending, value)) = reply {
-                    let _ = pending.response.send(Ok(value));
+                    if pending.job.is_some() {
+                        connection_error = chats.connected(&mut inbox, pending, value).await.err();
+                    } else {
+                        let _ = pending.response.send(Ok(value));
+                    }
+                }
+                if chats.ready() && connection_error.is_none() {
+                    connection_error = chats.submit(&mut inbox).await.err();
                 }
             }
             Input::Event(Err(ClientError::Timeout)) => {}
@@ -2072,6 +2215,10 @@ async fn run_pm(
         }
     }
     let failure = terminal.clone().unwrap_or(ClientError::Closed);
+    chats
+        .release_jobs(&mut inbox, &active, options.operation_timeout)
+        .await;
+    chats.reset(&failure);
     status.send_replace(ConnectionStatus::Closed { cause: terminal });
     commands.close();
     for (_, pending) in active {
