@@ -51,6 +51,14 @@ Chatango SDK.
 Room names are always supplied by the caller. Routing uses Chatango's shard weights
 and official digest overrides, with no application-specific room assignments.
 
+Use `room::room_handle` for keys shared between room sessions and metadata.
+A group page uses the ASCII DNS label in its widget. For example, the fox
+emoji, its UTF-8 URL spelling and its DNS label identify one room. Both
+the socket login and the group profile request carry that label. The
+underscores in `-_-` remain literal. Captured widget fixtures in
+`src/room.rs` and `src/client/resources.rs` cover both paths. User profile
+lookups retain their account syntax.
+
 Plain room and PM sends encode text without choosing a name color, font, or text
 color. Room `send_markup` preserves caller-supplied formatting. PM `send_markup`
 accepts complete PM markup, including the `<m v="1">` envelope. Applications can

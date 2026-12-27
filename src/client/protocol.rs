@@ -29,7 +29,7 @@ pub use resources::{
 };
 pub use room_content::{AnnouncementSettings, RoomAnnouncement};
 
-use crate::room::{room_host, room_markup, room_message, SendError};
+use crate::room::{room_handle, room_host, room_markup, room_message, SendError};
 use crate::{ChatEvent, RoomMessage, RoomMessages};
 use async_trait::async_trait;
 use moderator::ModeratorState;
@@ -804,12 +804,12 @@ impl RoomSession {
         if invalid_credential_field(username) || invalid_credential_field(password) {
             return Err(ClientError::InvalidCredentials);
         }
-        room_host(room)?;
-        let login = authenticate(&mut socket, room, username, password).await?;
+        let room = room_handle(room)?;
+        let login = authenticate(&mut socket, &room, username, password).await?;
         Ok(Self {
             socket: Box::new(socket),
             username: username.to_owned(),
-            room: room.trim().to_lowercase(),
+            room,
             session_id: login.session_id,
             owner: login.owner,
             moderators: login.moderators,
@@ -3656,6 +3656,35 @@ mod tests {
                 "blocklist:block::next:500\r\n",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn reconnect_and_inspection_use_the_widget_handle() {
+        for (input, expected) in [
+            ("🦊", "xn--9s9h"),
+            ("%F0%9F%A6%8A", "xn--9s9h"),
+            ("-_-", "-_-"),
+            ("ROOM_Name", "room_name"),
+        ] {
+            for handle in [input, expected] {
+                let peer = Arc::new(Mutex::new(MockRoomConnection {
+                    responses: ["v:15:15", "ok:owner:123:M:user:1000:127.0.0.1::0"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    sent: Vec::new(),
+                    closed: false,
+                }));
+                let observation = inspect_over(peer.clone(), handle, "user", "pass")
+                    .await
+                    .unwrap();
+                assert_eq!(observation.room, expected);
+                assert_eq!(
+                    peer.lock().unwrap().sent,
+                    ["v\0".to_string(), format!("bauth:{expected}::user:pass\0")]
+                );
+            }
+        }
     }
 
     #[tokio::test]

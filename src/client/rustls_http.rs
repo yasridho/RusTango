@@ -61,7 +61,7 @@ impl RustlsHttp {
     }
 
     pub(super) async fn room_metadata(room: &str) -> Result<RoomMetadata, ClientError> {
-        let normalized = normalized_handle(room)?;
+        let normalized = crate::room::room_handle(room)?;
         let response = Self::public_xml(&group_profile_path(&normalized)).await?;
         let mut metadata = parse_room_metadata(&normalized, &response.body)?;
         metadata.last_modified = response.last_modified;

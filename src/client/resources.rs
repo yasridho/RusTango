@@ -257,6 +257,19 @@ mod tests {
 
     #[test]
     fn widget_paths_share_the_first_party_handle_sharding() {
+        for (handle, shard) in [
+            ("🦊", "/x/n/xn--9s9h"),
+            ("%F0%9F%A6%8A", "/x/n/xn--9s9h"),
+            ("-_-", "/sp/sp-_-"),
+            ("room_name", "/r/o/room_name"),
+        ] {
+            let room = crate::room::room_handle(handle).unwrap();
+            assert_eq!(
+                group_profile_path(&room),
+                format!("/groupinfo{shard}/gprofile.xml")
+            );
+        }
+        assert!(normalized_handle("🦊").is_err());
         assert_eq!(
             group_profile_path("example"),
             "/groupinfo/e/x/example/gprofile.xml"

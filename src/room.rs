@@ -95,7 +95,7 @@ const WEIGHTS: &[(&str, u16)] = &[
 pub enum SendError {
     /// The normalized room name was empty.
     EmptyRoom,
-    /// Room characters were outside ASCII letters, digits, hyphen and underscore.
+    /// The input could not be converted to a supported room handle.
     InvalidRoom,
     /// Channel was not a decimal `u32` string.
     InvalidChannel,
@@ -107,25 +107,65 @@ pub enum SendError {
     EmptyMessage,
 }
 
-/// Selects the WebSocket host for a room before opening a connection.
-/// The room is trimmed/lowercased and routed using the official weighted table
-/// and digest overrides, without application-specific room assignments.
+/// Canonical Chatango widget handle for routing, login and group metadata.
+/// Accept ASCII handles or an emoji label, optionally escaped as UTF-8.
+/// Keep the same ASCII key for Unicode input and its DNS spelling.
+///
+/// # Errors
+/// Returns [`SendError`] for empty, malformed or oversized handles.
+pub fn room_handle(input: &str) -> Result<String, SendError> {
+    use unicode_properties::UnicodeEmoji;
+
+    // At most 64 scalars, each encoded as up to four %XX bytes.
+    if input.len() > 64 * 4 * 3 || input.chars().any(char::is_control) {
+        return Err(SendError::InvalidRoom);
+    }
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(SendError::EmptyRoom);
+    }
+    // Escapes must start with the high bit set. Malformed escapes left by
+    // percent_decode_str fail the alphabet check below.
+    if input.split('%').skip(1).any(|escape| {
+        !matches!(
+            escape.as_bytes().first(),
+            Some(b'8'..=b'9' | b'A'..=b'F' | b'a'..=b'f')
+        )
+    }) {
+        return Err(SendError::InvalidRoom);
+    }
+    let decoded = percent_encoding::percent_decode_str(input)
+        .decode_utf8()
+        .map_err(|_| SendError::InvalidRoom)?;
+    if decoded.len() > 64 * 4
+        || !decoded.chars().all(|c| {
+            if c.is_ascii() {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+            } else {
+                c.is_emoji_char() && !c.is_emoji_component()
+            }
+        })
+    {
+        return Err(SendError::InvalidRoom);
+    }
+    let handle = if decoded.is_ascii() {
+        decoded.to_ascii_lowercase()
+    } else {
+        idna::domain_to_ascii_strict(&decoded).map_err(|_| SendError::InvalidRoom)?
+    };
+    if handle.len() > 64 {
+        return Err(SendError::InvalidRoom);
+    }
+    Ok(handle)
+}
+
+/// Selects the WebSocket host using the widget's canonical handle.
 ///
 /// # Errors
 ///
 /// Returns [`SendError::EmptyRoom`] or [`SendError::InvalidRoom`] for invalid input.
 pub fn room_host(room: &str) -> Result<String, SendError> {
-    let normalized = room.trim().to_lowercase();
-    if normalized.is_empty() {
-        return Err(SendError::EmptyRoom);
-    }
-
-    if !normalized
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(SendError::InvalidRoom);
-    }
+    let normalized = room_handle(room)?;
     let server_number = widget_server(&normalized, SHARD_OVERRIDES)?;
     Ok(format!("s{server_number}.chatango.com"))
 }
@@ -246,6 +286,41 @@ mod tests {
         assert_eq!(widget_server("abc", &overrides), Ok(92));
         assert_eq!(widget_server("iu", &overrides), Ok(62));
         assert!(SHARD_OVERRIDES.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn widget_handle_routes_before_lookup() {
+        // Anonymous Chatango widget, revision r1127261954.
+        for input in ["🦊", "%F0%9F%A6%8A", "%f0%9f%a6%8a", "XN--9S9H"] {
+            assert_eq!(room_handle(input).unwrap(), "xn--9s9h");
+            assert_eq!(room_host(input).unwrap(), "s17.chatango.com");
+        }
+        assert_eq!(room_host("-_-").unwrap(), "s60.chatango.com");
+        assert_eq!(room_handle("My_Room-1").unwrap(), "my_room-1");
+        for input in [
+            "%",
+            "%ZZ",
+            "%F0%9F",
+            "%00",
+            "%0d",
+            "%0A",
+            "%3A",
+            "%2f",
+            "%41",
+            "%25F0",
+            "a.b",
+            "a:b",
+            "x#y",
+            "x?y",
+            "a b",
+            "a\0",
+            "a\n",
+            "café",
+            "Kelvin",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(room_handle(input), Err(SendError::InvalidRoom), "{input:?}");
+        }
     }
 
     #[test]

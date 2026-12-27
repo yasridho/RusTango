@@ -411,7 +411,7 @@ impl RoomSession {
         options.validate()?;
         let factory: Arc<dyn RoomConnector> = Arc::new(RoomCredentials {
             session: options.session_for(account),
-            room: room.to_owned(),
+            room: crate::room::room_handle(room)?,
             account: account.to_owned(),
             password: password.to_owned(),
         });
@@ -523,7 +523,7 @@ impl RoomSession {
 
     /// Reads public room title/description over HTTPS without joining the room.
     ///
-    /// The room is trimmed and lowercased. Uses the [public HTTP limits](crate::client#independent-public-http-reads).
+    /// The room uses [the widget handle](crate::room::room_handle). Uses the [public HTTP limits](crate::client#independent-public-http-reads).
     /// Invalid handles or malformed/placeholder XML return [`ClientError::Protocol`];
     /// HTTP/network failures, deadlines and oversized bodies remain typed errors.
     pub async fn metadata(room: &str) -> Result<RoomMetadata, ClientError> {
