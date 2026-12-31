@@ -142,9 +142,21 @@ pub struct RoomMessageSource {
 }
 
 /// Server evidence used to address moderation operations.
+/// Private sender evidence. Never infer either field from a message ID.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct RoomIdentifiers {
+    /// Participant UID.
+    pub puid: Option<String>,
+    /// User network identifier.
+    pub unid: Option<String>,
+}
+
 /// IP/session evidence may be sensitive; avoid routine logging or persistence.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MessageEvidence {
+    /// Independent participant and network identifiers from the room frame.
+    /// Keep the pair behind one pointer to avoid inflating every event variant.
+    pub identifiers: Option<Box<RoomIdentifiers>>,
     /// Sender IP evidence, when exposed to this connection.
     pub ip: Option<String>,
     /// Session-related sender evidence supplied with the message.
@@ -245,6 +257,10 @@ impl RoomMessages {
                         String::new()
                     },
                     evidence: MessageEvidence {
+                        identifiers: Some(Box::new(RoomIdentifiers {
+                            puid: nonempty(fields[3]),
+                            unid: nonempty(fields[4]),
+                        })),
                         ip: nonempty(fields[6]),
                         session_id: nonempty(if websocket { fields[3] } else { fields[4] }),
                         moderation_id: nonempty(fields[4]),
@@ -465,6 +481,34 @@ pub fn visible_pm_markup(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_evidence_survives_both_room_frame_formats() {
+        for websocket in [true, false] {
+            let mut messages = RoomMessages::default();
+            let frame = "b:1794120720.1:Alice::01234567:opaque:temp:192.0.2.2:0::hello";
+            let event = if websocket {
+                messages.accept_websocket("sample", frame)
+            } else {
+                messages.accept("sample", frame)
+            };
+            let Some(ChatEvent::LiveRoom(msg)) = event.unwrap() else {
+                panic!("expected message")
+            };
+            assert_eq!(
+                msg.evidence.identifiers.as_ref().unwrap().puid.as_deref(),
+                Some("01234567")
+            );
+            assert_eq!(
+                msg.evidence.identifiers.as_ref().unwrap().unid.as_deref(),
+                Some("opaque")
+            );
+            assert_eq!(
+                msg.evidence.session_id.as_deref(),
+                Some(if websocket { "01234567" } else { "opaque" })
+            );
+        }
+    }
 
     #[test]
     fn styled_history_and_live_messages_preserve_original_markup_flags_and_name() {
