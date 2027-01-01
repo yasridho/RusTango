@@ -462,7 +462,11 @@ fn decode_entities(value: &str) -> String {
 }
 
 fn clean_room_body(value: &str) -> String {
-    decode_entities(&strip_html(&value.replace("<br/>", "\n")))
+    let lines = value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("<br/>", "\n");
+    decode_entities(&strip_html(&lines))
 }
 
 /// Decodes room markup to the same text emitted by room message events.
@@ -474,7 +478,11 @@ pub fn visible_room_markup(value: &str) -> String {
 /// Decodes a PM's markup while retaining direction-formatting controls.
 pub fn visible_pm_markup(value: &str) -> String {
     decode_entities(&strip_html(
-        &value.replace("</P><P>", "\n").replace("<br/>", "\n"),
+        &value
+            .replace("</P><P>", "\n")
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace("<br/>", "\n"),
     ))
 }
 
@@ -597,7 +605,7 @@ mod tests {
             .unwrap()
             .strip_suffix("\r\n")
             .unwrap();
-        assert_eq!(body, "A &amp;amp; &lt;tag&gt;<br/>&#39;&quot;&#0;");
+        assert_eq!(body, "A &amp;amp; &lt;tag&gt;\r&#39;&quot;&#0;");
         assert_eq!(clean_room_body(body), text);
     }
 

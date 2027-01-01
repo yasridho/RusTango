@@ -183,7 +183,7 @@ pub fn room_message(client_id: &str, channel: &str, message: &str) -> Result<Str
 }
 
 /// Encodes text as Chatango room markup, without adding colors or font choices.
-/// CRLF and lone CR are normalized to line breaks; protocol NULs are encoded.
+/// Room line breaks use one carriage return. Protocol NULs are encoded.
 pub fn escape_text(message: &str) -> String {
     message
         .replace('&', "&amp;")
@@ -192,8 +192,8 @@ pub fn escape_text(message: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
         .replace('\0', "&#0;")
-        .replace("\r\n", "\n")
-        .replace(['\r', '\n'], "<br/>")
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
 }
 
 /// Constructs a room send from caller-supplied Chatango markup.
@@ -220,8 +220,9 @@ pub fn room_markup(client_id: &str, channel: &str, message: &str) -> Result<Stri
 
     let markup = message
         .replace('\0', "&#0;")
-        .replace("\r\n", "<br/>")
-        .replace(['\r', '\n'], "<br/>");
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .replace("<br/>", "\r");
     Ok(format!("bm:{client_id}:{channel}:{markup}\r\n"))
 }
 
@@ -346,7 +347,7 @@ mod tests {
     fn text_sends_escape_content_without_inserting_presentation() {
         assert_eq!(
             room_message("a1z9", "0", "hello\n<world>"),
-            Ok("bm:a1z9:0:hello<br/>&lt;world&gt;\r\n".into()),
+            Ok("bm:a1z9:0:hello\r&lt;world&gt;\r\n".into()),
         );
     }
 
@@ -354,7 +355,7 @@ mod tests {
     fn trusted_markup_is_preserved_without_allowing_frame_injection() {
         assert_eq!(
             room_markup("a1z9", "0", "<b>hello</b>\r\nnext\0"),
-            Ok("bm:a1z9:0:<b>hello</b><br/>next&#0;\r\n".into()),
+            Ok("bm:a1z9:0:<b>hello</b>\rnext&#0;\r\n".into()),
         );
     }
 
@@ -368,11 +369,22 @@ mod tests {
         }
         assert_eq!(
             room_message("id", "0", "a\r\nb\rc\n\0").unwrap(),
-            "bm:id:0:a<br/>b<br/>c<br/>&#0;\r\n"
+            "bm:id:0:a\rb\rc\r&#0;\r\n"
         );
         assert_eq!(
             room_markup("id", "0", "<n123abc/><f x10abc='1'>custom</f>").unwrap(),
             "bm:id:0:<n123abc/><f x10abc='1'>custom</f>\r\n"
+        );
+    }
+
+    #[test]
+    fn markup_line_breaks_cost_one_byte_without_creating_another_frame() {
+        let frame = room_markup("id", "0", "a<br/>b\r\nc\rd\n\ne\0").unwrap();
+        assert_eq!(frame, "bm:id:0:a\rb\rc\rd\r\re&#0;\r\n");
+        assert_eq!(frame.matches("\r\n").count(), 1);
+        assert_eq!(
+            room_message("id", "0", "<br/>").unwrap(),
+            "bm:id:0:&lt;br/&gt;\r\n"
         );
     }
 
