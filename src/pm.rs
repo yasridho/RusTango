@@ -19,8 +19,8 @@ use crate::client::ClientError;
 /// This adds no name color, font, or text color.
 pub fn escape_text(text: &str) -> String {
     let escaped = crate::room::escape_text(text);
-    if escaped.contains("<br/>") {
-        format!("<P>{}</P>", escaped.replace("<br/>", "</P><P>"))
+    if escaped.contains('\r') {
+        format!("<P>{}</P>", escaped.replace('\r', "</P><P>"))
     } else {
         escaped
     }
@@ -55,8 +55,9 @@ pub fn pm_markup(account: &str, markup: &str) -> Result<String, ClientError> {
     }
     let markup = markup
         .replace('\0', "&#0;")
-        .replace("\r\n", "\n")
-        .replace(['\r', '\n'], "<br/>");
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .replace("<br/>", "\r");
     Ok(format!("msg:{account}:{markup}\r\n"))
 }
 
@@ -88,7 +89,7 @@ mod tests {
         );
         assert_eq!(
             pm_markup("alice", "one\0two\r\nthree").unwrap(),
-            "msg:alice:one&#0;two<br/>three\r\n"
+            "msg:alice:one&#0;two\rthree\r\n"
         );
         assert!(pm_markup("alice\r\nmsg:bob", markup).is_err());
         assert!(pm_message("alice", "").is_err());

@@ -1025,7 +1025,7 @@ async fn text_and_caller_markup_use_neutral_framing_and_preserve_message_content
         .unwrap();
     assert_eq!(
         markup,
-        "first<br/>second &amp; &lt;tag&gt;\u{2067}hello\u{2069}"
+        "first\rsecond &amp; &lt;tag&gt;\u{2067}hello\u{2069}"
     );
     peer.confirm(markup, "plain", "plain-final");
     assert_eq!(sending.await.unwrap().unwrap().server_id, "plain-final");
